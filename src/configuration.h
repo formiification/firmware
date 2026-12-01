@@ -108,15 +108,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 
 // Answer a unicast NodeInfo request aimed at another node from our local cache, replying with the
-// sender spoofed as that node. Off by default; enable per-build with
-// -D MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE=1. Unit-test builds opt in so the suite keeps
-// covering the path (mirrors TMM_HAS_NODEINFO_CACHE's PIO_UNIT_TESTING opt-in).
+// sender spoofed as that node. Upstream compiles this out by default; the fork keeps it built in.
+// It still does nothing until traffic_management.nodeinfo_direct_response_max_hops is set > 0,
+// and the role ceilings apply (routers one hop out, other roles direct neighbours only).
+// Build with -D MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE=0 to drop it.
 #ifndef MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
-#ifdef PIO_UNIT_TESTING
 #define MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE 1
-#else
-#define MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE 0
-#endif
 #endif
 
 /// Convert a preprocessor name into a quoted string
