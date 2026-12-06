@@ -4,7 +4,8 @@
 #include "SinglePortModule.h"
 #include "concurrency/OSThread.h"
 
-// PKI DM text commands from an admin key: list/add/remove favorites and ignored, send our NodeInfo, !help.
+// PKI DM text commands from an admin key: list/add/remove favorites and ignored, list direct neighbours with
+// their SNR, send our NodeInfo, report versions, !help.
 // Everyone else is ignored silently; the text is always passed on to the other modules.
 class NodeListCmdModule : public SinglePortModule, private concurrency::OSThread
 {
@@ -17,7 +18,7 @@ class NodeListCmdModule : public SinglePortModule, private concurrency::OSThread
     int32_t runOnce() override;
 
   private:
-    enum class ListKind : uint8_t { FAVORITES, IGNORED };
+    enum class ListKind : uint8_t { FAVORITES, IGNORED, DIRECTS };
 
     // One page goes out per runOnce() so a long list doesn't flood the channel.
     struct ListJob {
@@ -32,6 +33,9 @@ class NodeListCmdModule : public SinglePortModule, private concurrency::OSThread
     uint32_t lastListMs = 0;
     NodeNum lastListFrom = 0;
 
+    static size_t countFor(ListKind kind);
+    static uint16_t perPageFor(ListKind kind);
+    static const char *labelFor(ListKind kind);
     void startList(const meshtastic_MeshPacket &mp, ListKind kind, const char *arg);
     void handleFlag(const meshtastic_MeshPacket &mp, ListKind kind, bool set, const char *arg);
     void handleNodeInfo(const meshtastic_MeshPacket &mp, const char *arg);

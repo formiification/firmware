@@ -1,9 +1,9 @@
 #include "configuration.h"
 #if !MESHTASTIC_EXCLUDE_NODELISTCMDS && !MESHTASTIC_EXCLUDE_PKI && !MESHTASTIC_EXCLUDE_TEXTMESSAGE
-#include "NodeListCmdModule.h"
 #include "MeshService.h"
 #include "MessageStore.h"
 #include "NodeDB.h"
+#include "NodeListCmdModule.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "gps/RTC.h"
@@ -19,12 +19,19 @@
 #include <nrf_sdm.h>
 #endif
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 // Worst-case line "\n!xxxxxxxx SSSS 9999d" is 21 bytes; 9 lines plus the header stay under the PKI payload limit.
 static constexpr uint16_t ENTRIES_PER_PAGE = 9;
+// !directs adds " -20.2" per line (27 bytes worst case), so 6 lines plus the header.
+static constexpr uint16_t DIRECTS_PER_PAGE = 6;
+// A zero-hop entry older than this is history, not a neighbour we can reach now.
+static constexpr uint32_t DIRECTS_MAX_AGE_SECS = 24 * 60 * 60;
+// Neighbours sorted per page; MAX_NUM_NODES is a runtime value on PSRAM boards, so the buffer has its own cap.
+static constexpr size_t DIRECTS_CAP = 64;
 static constexpr uint32_t PAGE_INTERVAL_MS = 6 * 1000;
 static constexpr uint32_t LIST_COOLDOWN_MS = 10 * 1000;
 static constexpr size_t MAX_REPLY_LEN = 200;
@@ -34,6 +41,14 @@ static bool matches(const meshtastic_NodeInfoLite *n, bool favorites)
     return favorites ? nodeInfoLiteIsFavorite(n) : nodeInfoLiteIsIgnored(n);
 }
 
+// Heard at zero hops over our own radio (an RF SNR on record, not via MQTT) within the last day. Without a
+// trusted clock last_heard stays 0, so age cannot be judged: such nodes are listed with age "?".
+static bool isDirect(const meshtastic_NodeInfoLite *n)
+{
+    return n->num != nodeDB->getNodeNum() && n->has_hops_away && n->hops_away == 0 && !nodeInfoLiteViaMqtt(n) &&
+           nodeInfoLiteHasSnr(n) && (n->last_heard == 0 || sinceLastSeen(n) < DIRECTS_MAX_AGE_SECS);
+}
+
 static size_t countMatching(bool favorites)
 {
     size_t count = 0;
@@ -41,6 +56,31 @@ static size_t countMatching(bool favorites)
         if (matches(nodeDB->getMeshNodeByIndex(i), favorites))
             count++;
     return count;
+}
+
+// NodeDB indices of the direct neighbours, best SNR first; returns how many were stored.
+static size_t collectDirects(uint16_t *out, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < nodeDB->getNumMeshNodes() && n < cap; i++)
+        if (isDirect(nodeDB->getMeshNodeByIndex(i)))
+            out[n++] = (uint16_t)i;
+    // Insertion sort: at most a few dozen neighbours.
+    for (size_t i = 1; i < n; i++) {
+        uint16_t v = out[i];
+        float snr = nodeDB->getMeshNodeByIndex(v)->snr;
+        size_t j = i;
+        for (; j > 0 && nodeDB->getMeshNodeByIndex(out[j - 1])->snr < snr; j--)
+            out[j] = out[j - 1];
+        out[j] = v;
+    }
+    return n;
+}
+
+static void formatSnr(float snr, char *out, size_t outLen)
+{
+    long t = lroundf(snr * 10.0f);
+    snprintf(out, outLen, "%s%ld.%ld", t < 0 ? "-" : "", labs(t) / 10, labs(t) % 10);
 }
 
 static void formatAge(const meshtastic_NodeInfoLite *n, char *out, size_t outLen)
@@ -127,6 +167,8 @@ ProcessMessage NodeListCmdModule::handleReceived(const meshtastic_MeshPacket &mp
     const char *arg;
     if ((arg = matchCommand(buf, "!list_favorites")))
         startList(mp, ListKind::FAVORITES, arg);
+    else if ((arg = matchCommand(buf, "!directs")))
+        startList(mp, ListKind::DIRECTS, arg);
     else if ((arg = matchCommand(buf, "!list_ignored")))
         startList(mp, ListKind::IGNORED, arg);
     else if ((arg = matchCommand(buf, "!addfav")))
@@ -143,9 +185,30 @@ ProcessMessage NodeListCmdModule::handleReceived(const meshtastic_MeshPacket &mp
         handleVersion(mp);
     else if (matchCommand(buf, "!help"))
         sendText(mp.from, mp.public_key.bytes,
-                 "!list_favorites|!list_ignored [page]\n!addfav|!unfav|!addign|!unignore ID\n!nodeinfo ID\n!ver\n!help");
+                 "!list_favorites|!list_ignored|!directs [page]\n!addfav|!unfav|!addign|!unignore ID\n!nodeinfo ID\n!ver");
 
     return ProcessMessage::CONTINUE;
+}
+
+size_t NodeListCmdModule::countFor(ListKind kind)
+{
+    if (kind != ListKind::DIRECTS)
+        return countMatching(kind == ListKind::FAVORITES);
+    size_t count = 0;
+    for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++)
+        if (isDirect(nodeDB->getMeshNodeByIndex(i)))
+            count++;
+    return count < DIRECTS_CAP ? count : DIRECTS_CAP;
+}
+
+uint16_t NodeListCmdModule::perPageFor(ListKind kind)
+{
+    return kind == ListKind::DIRECTS ? DIRECTS_PER_PAGE : ENTRIES_PER_PAGE;
+}
+
+const char *NodeListCmdModule::labelFor(ListKind kind)
+{
+    return kind == ListKind::FAVORITES ? "FAV" : kind == ListKind::IGNORED ? "IGN" : "DIR";
 }
 
 void NodeListCmdModule::startList(const meshtastic_MeshPacket &mp, ListKind kind, const char *arg)
@@ -159,9 +222,9 @@ void NodeListCmdModule::startList(const meshtastic_MeshPacket &mp, ListKind kind
         return;
     }
 
-    const bool favorites = kind == ListKind::FAVORITES;
-    const size_t total = countMatching(favorites);
-    const uint16_t pages = total ? (total + ENTRIES_PER_PAGE - 1) / ENTRIES_PER_PAGE : 1;
+    const size_t total = countFor(kind);
+    const uint16_t perPage = perPageFor(kind);
+    const uint16_t pages = total ? (total + perPage - 1) / perPage : 1;
 
     uint16_t first = 0, last = pages - 1;
     if (*arg) {
@@ -169,7 +232,7 @@ void NodeListCmdModule::startList(const meshtastic_MeshPacket &mp, ListKind kind
         long page = strtol(arg, &end, 10);
         if (end == arg || page < 1 || page > pages) {
             char msg[48];
-            snprintf(msg, sizeof(msg), "%s no page %s (pages=%u)", favorites ? "FAV" : "IGN", arg, pages);
+            snprintf(msg, sizeof(msg), "%s no page %s (pages=%u)", labelFor(kind), arg, pages);
             sendText(mp.from, mp.public_key.bytes, msg);
             return;
         }
@@ -178,8 +241,7 @@ void NodeListCmdModule::startList(const meshtastic_MeshPacket &mp, ListKind kind
 
     lastListFrom = mp.from;
     lastListMs = Time::getMillis();
-    LOG_INFO("NodeListCmd: %s pages %u-%u of %u to 0x%08x", favorites ? "favorites" : "ignored", first + 1, last + 1, pages,
-             mp.from);
+    LOG_INFO("NodeListCmd: %s pages %u-%u of %u to 0x%08x", labelFor(kind), first + 1, last + 1, pages, mp.from);
 
     job.active = true;
     job.to = mp.from;
@@ -195,25 +257,42 @@ int32_t NodeListCmdModule::runOnce()
     if (!job.active)
         return INT32_MAX;
 
-    const bool favorites = job.kind == ListKind::FAVORITES;
+    const ListKind kind = job.kind;
+    const uint16_t perPage = perPageFor(kind);
     // Recounted per page: the list may change between parts, the header shows what this part saw.
-    const size_t total = countMatching(favorites);
-    const uint16_t pages = total ? (total + ENTRIES_PER_PAGE - 1) / ENTRIES_PER_PAGE : 1;
+    static uint16_t directs[DIRECTS_CAP];
+    const size_t total = kind == ListKind::DIRECTS ? collectDirects(directs, DIRECTS_CAP) : countFor(kind);
+    const uint16_t pages = total ? (total + perPage - 1) / perPage : 1;
 
     char out[MAX_REPLY_LEN + 1];
-    int len = snprintf(out, sizeof(out), "%s %u/%u n=%u%s", favorites ? "FAV" : "IGN", job.nextPage + 1, pages, (unsigned)total,
+    int len = snprintf(out, sizeof(out), "%s %u/%u n=%u%s", labelFor(kind), job.nextPage + 1, pages, (unsigned)total,
                        getRTCQuality() == RTCQualityNone ? " clk?" : "");
 
-    const size_t skip = (size_t)job.nextPage * ENTRIES_PER_PAGE;
+    const size_t skip = (size_t)job.nextPage * perPage;
     size_t seen = 0, listed = 0;
-    for (size_t i = 0; i < nodeDB->getNumMeshNodes() && listed < ENTRIES_PER_PAGE; i++) {
-        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNodeByIndex(i);
-        if (!matches(node, favorites) || seen++ < skip)
-            continue;
-        char name[sizeof(node->short_name)], age[8];
+    for (size_t i = 0; listed < perPage; i++) {
+        const meshtastic_NodeInfoLite *node;
+        if (kind == ListKind::DIRECTS) {
+            if (skip + i >= total)
+                break;
+            node = nodeDB->getMeshNodeByIndex(directs[skip + i]);
+        } else {
+            if (i >= nodeDB->getNumMeshNodes())
+                break;
+            node = nodeDB->getMeshNodeByIndex(i);
+            if (!matches(node, kind == ListKind::FAVORITES) || seen++ < skip)
+                continue;
+        }
+        char name[sizeof(node->short_name)], age[8], snr[12];
         formatShortName(node, name, sizeof(name));
         formatAge(node, age, sizeof(age));
-        int w = snprintf(out + len, sizeof(out) - len, "\n!%08x %s %s", node->num, name, age);
+        int w;
+        if (kind == ListKind::DIRECTS) {
+            formatSnr(node->snr, snr, sizeof(snr));
+            w = snprintf(out + len, sizeof(out) - len, "\n!%08x %s %s %s", node->num, name, snr, age);
+        } else {
+            w = snprintf(out + len, sizeof(out) - len, "\n!%08x %s %s", node->num, name, age);
+        }
         if (w < 0 || (size_t)(len + w) >= sizeof(out))
             break;
         len += w;
