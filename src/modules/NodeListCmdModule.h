@@ -40,7 +40,10 @@ class NodeListCmdModule : public SinglePortModule, private concurrency::OSThread
     void handleFlag(const meshtastic_MeshPacket &mp, ListKind kind, bool set, const char *arg);
     void handleNodeInfo(const meshtastic_MeshPacket &mp, const char *arg);
     void handleVersion(const meshtastic_MeshPacket &mp);
+    void handleOta(const meshtastic_MeshPacket &mp, const char *cmd, const char *arg);
     void sendText(NodeNum to, const uint8_t *key, const char *text);
+    static NodeListCmdModule *instance; // for the LoRaOTA end-of-seed notice
+    static void otaNotify(NodeNum to, const uint8_t *key, const char *text);
 };
 
 #endif

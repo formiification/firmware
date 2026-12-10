@@ -42,6 +42,16 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
   public:
     /// Read-only view of the staged image, for status text (NodeListCmd !ver).
     const lora_ota::OtaStaging &stagingView() const { return staging; }
+
+    // Text-command entry points (NodeListCmd !ota/!seed/!install). The caller has already checked that the
+    // request is a PKI DM from an admin key; replies and the end-of-seed notice go back as PKI text.
+    enum class TextResult : uint8_t { Ok, Busy, NoImage, NotReady, Installed, SameTarget, Idle };
+    using TextNotify = void (*)(NodeNum to, const uint8_t *key, const char *text);
+    void setTextNotify(TextNotify fn) { textNotify = fn; }
+    TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key);
+    TextResult textSeedStop();
+    TextResult textInstall();
+    void textStatus(char *out, size_t len) const;
     LoraOtaModule();
     ~LoraOtaModule(); // out of line: Verify is incomplete here
 
@@ -70,6 +80,9 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
         uint32_t lastRxMs = 0;
         uint32_t lastQueryMs = 0;
         uint32_t doneMs = 0;
+        uint8_t dutyPermille = 0; // asked of the target in Start
+        NodeNum textTo = 0;       // admin who started it with !seed: told the result as text
+        uint8_t textKey[32] = {0};
     };
 
     void send_frame(const uint8_t *data, size_t len) override;
@@ -98,6 +111,9 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
     void sendSeedReport(NodeNum to, uint8_t channel, NodeNum target, RelayState state, uint8_t targetPhase, uint16_t acked,
                         uint16_t total, uint8_t reject, uint8_t session);
     bool relayActive() const;
+    RelayState beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille);
+    void installNow(uint32_t rebootDelayMs);
+    TextNotify textNotify = nullptr;
     void requestKey(NodeNum peer, uint8_t channel);
     void noteHops(const meshtastic_MeshPacket &mp);
     int hopsTo(NodeNum peer) const;

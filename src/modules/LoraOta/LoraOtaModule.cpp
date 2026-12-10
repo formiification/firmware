@@ -6,12 +6,12 @@
 #include "NodeDB.h"
 #include "OtaInstall.h"
 #include "OtaUnxz.h"
-#include "UptimeClock.h"
-#include "main.h"
-#include "airtime.h"
-#include "modules/NodeInfoModule.h"
 #include "RadioLibInterface.h"
+#include "UptimeClock.h"
+#include "airtime.h"
+#include "main.h"
 #include "mesh/Throttle.h"
+#include "modules/NodeInfoModule.h"
 #include "ota_common/sha256.h"
 #include <algorithm>
 #include <cstring>
@@ -43,9 +43,11 @@ constexpr uint32_t PACKET_OVERHEAD = 16 + 12 + 6; // header, PKI tag/nonce, Data
 // Share of airtime a transfer may take, set by the seeder in Start (byte 12, permille) and enforced by the
 // receiver; capped under the firmware's polite limit (half the EU868 duty cycle) so a relay never stalls on it.
 constexpr uint16_t RX_DUTY_DEFAULT_PERMILLE = 35, RX_DUTY_MIN_PERMILLE = 5, RX_DUTY_MAX_PERMILLE = 45;
-constexpr uint8_t RELAY_DUTY_PERMILLE = 35;
+constexpr uint8_t RELAY_DUTY_PERMILLE = 35;     // node-to-node seed ordered by the panel (SeedTo)
+constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 10; // node-to-node seed started by the !seed text command: always 1 %
 constexpr uint32_t POLL_BACKOFF_MAX_MS = 60 * 1000;
-constexpr uint32_t INSTALL_REBOOT_DELAY_MS = 3000; // lets the Installing status leave the radio
+constexpr uint32_t INSTALL_REBOOT_DELAY_MS = 3000;      // lets the Installing status leave the radio
+constexpr uint32_t TEXT_INSTALL_REBOOT_DELAY_MS = 8000; // the !install reply is a queued PKI text: give it time
 const char ACTIVATE_TAG[] = "LOTA-ACTIVATE";
 
 void putLe16(uint8_t *p, uint16_t v)
@@ -59,6 +61,14 @@ void putLe32(uint8_t *p, uint32_t v)
         p[i] = v >> (8 * i);
 }
 } // namespace
+
+static const char *relayStateName(RelayState s)
+{
+    static const char *const names[] = {"idle",    "starting", "sending", "sent",     "verified", "failed",
+                                        "aborted", "timeout",  "refused", "no-image", "stopped",  "busy"};
+    const auto i = static_cast<uint8_t>(s);
+    return i < sizeof(names) / sizeof(names[0]) ? names[i] : "?";
+}
 
 struct LoraOtaModule::Verify {
     ota_unxz *dec = nullptr;
@@ -244,8 +254,8 @@ void LoraOtaModule::sendStatus(NodeNum to, uint8_t channel, NodeNum via, int8_t 
         memcpy(p + 24, m.output_sha256, 8);
     strncpy(reinterpret_cast<char *>(p + 32), optstr(APP_ENV), 32);
     strncpy(reinterpret_cast<char *>(p + 64), optstr(APP_VERSION), 48);
-    putLe32(p + 112, appStart()); // lets the panel check that a package fits before sending it
-    putLe32(p + 116, via);        // node whose 0-hop Query we answer (a remote neighbour query), else 0
+    putLe32(p + 112, appStart());           // lets the panel check that a package fits before sending it
+    putLe32(p + 116, via);                  // node whose 0-hop Query we answer (a remote neighbour query), else 0
     p[120] = static_cast<uint8_t>(viaSnrQ); // SNR of that Query here, dB * 4
     sendTo(to, channel, b, sizeof(b), false);
 }
@@ -447,17 +457,22 @@ void LoraOtaModule::handleActivate(const meshtastic_MeshPacket &mp, const uint8_
         return;
     }
     LOG_INFO("LoRa OTA: installing staged image on reboot (requested by 0x%08x)", mp.from);
-    staging.flush();
     phase = Phase::Installing;
     sendStatus(mp.from, mp.channel);
+    installNow(INSTALL_REBOOT_DELAY_MS);
+}
+
+void LoraOtaModule::installNow(uint32_t rebootDelayMs)
+{
+    staging.flush();
+    phase = Phase::Installing;
     requestInstall();
-    rebootAtMsec = Time::timerEndsAtMillis(INSTALL_REBOOT_DELAY_MS);
+    rebootAtMsec = Time::timerEndsAtMillis(rebootDelayMs);
 }
 
 bool LoraOtaModule::relayActive() const
 {
-    return relay.state == RelayState::Starting || relay.state == RelayState::Transferring ||
-           relay.state == RelayState::Done;
+    return relay.state == RelayState::Starting || relay.state == RelayState::Transferring || relay.state == RelayState::Done;
 }
 
 void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t *p, size_t n)
@@ -476,20 +491,32 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
         relay.commanderChannel = mp.channel;
         relayReport(true);
         return;
-    } else if (relayActive() || rx || phase == Phase::Verifying)
-        refusal = RelayState::Busy;
-    else if (!staging.seedable() || target == nodeDB->getNodeNum())
-        refusal = RelayState::NoImage;
-    if (refusal != RelayState::Idle) {
+    }
+    if (refusal == RelayState::Idle)
+        refusal = beginRelay(target, channel, RELAY_DUTY_PERMILLE);
+    if (refusal != RelayState::Starting) {
         LOG_WARN("LoRa OTA: SeedTo 0x%08x from 0x%08x refused (%u)", target, mp.from, (unsigned)refusal);
         sendSeedReport(mp.from, mp.channel, target, refusal, 0xFF, 0, 0, 0, 0);
         return;
     }
     relay.commander = mp.from;
     relay.commanderChannel = mp.channel;
+    LOG_INFO("LoRa OTA: seeding staged image to 0x%08x for 0x%08x", target, mp.from);
+    relayReport(true);
+}
+
+RelayState LoraOtaModule::beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille)
+{
+    if (relayActive() || rx || phase == Phase::Verifying || phase == Phase::Installing)
+        return RelayState::Busy;
+    if (!staging.seedable() || target == 0 || target == nodeDB->getNodeNum())
+        return RelayState::NoImage;
+    relay.commander = 0;
+    relay.textTo = 0;
     const ota_common::Manifest &m = staging.manifest();
     relay.target = target;
     relay.channel = channel;
+    relay.dutyPermille = dutyPermille;
     relay.session = (uint8_t)random(1, 256);
     relay.leaves.clear();
     relay.leaves.reserve(m.block_count);
@@ -508,9 +535,8 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
     relay.lastStartMs = 0;
     relay.doneMs = 0;
     requestKey(target, channel); // relay frames to the target are DMs too
-    LOG_INFO("LoRa OTA: seeding staged image to 0x%08x for 0x%08x", target, mp.from);
-    relayReport(true);
     setIntervalFromNow(0);
+    return RelayState::Starting;
 }
 
 void LoraOtaModule::relaySendUnit(uint8_t type, uint16_t index, const uint8_t *data, size_t len)
@@ -601,7 +627,8 @@ void LoraOtaModule::relayTick()
         Throttle::hasElapsed(relay.lastStartMs, 60 * 1000)) {
         relay.state = RelayState::Starting; // target may have closed its idle session: re-kick, it resumes from flash
     }
-    if (relay.state == RelayState::Starting && (relay.lastStartMs == 0 || Throttle::hasElapsed(relay.lastStartMs, RELAY_START_RETRY_MS))) {
+    if (relay.state == RelayState::Starting &&
+        (relay.lastStartMs == 0 || Throttle::hasElapsed(relay.lastStartMs, RELAY_START_RETRY_MS))) {
         const ota_common::Manifest &m = staging.manifest();
         requestKey(relay.target, relay.channel); // the first request (at SeedTo) or its answer may be lost
         uint8_t f[ota_common::kFrameHeaderLen + 13];
@@ -613,7 +640,7 @@ void LoraOtaModule::relayTick()
         putLe32(b + 4, m.payload_length);
         putLe16(b + 8, sizeof(ota_common::Manifest));
         putLe16(b + 10, 64);
-        b[12] = RELAY_DUTY_PERMILLE; // the target paces its requests to this
+        b[12] = relay.dutyPermille; // the target paces its requests to this
         sendTo(relay.target, relay.channel, f, sizeof(f), true);
         relay.lastStartMs = millis();
     }
@@ -642,6 +669,13 @@ void LoraOtaModule::relayFinish(RelayState s)
     relay.acked.shrink_to_fit();
     LOG_INFO("LoRa OTA: relay to 0x%08x finished (%u)", relay.target, (unsigned)s);
     relayReport(true);
+    if (relay.textTo && textNotify) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "OTA seed !%08x %s %u/%u", relay.target, relayStateName(s), relay.ackedCount,
+                 staging.hasManifest() ? (unsigned)staging.manifest().block_count : 0u);
+        textNotify(relay.textTo, relay.textKey, msg);
+        relay.textTo = 0;
+    }
 }
 
 void LoraOtaModule::sendSeedReport(NodeNum to, uint8_t channel, NodeNum target, RelayState state, uint8_t targetPhase,
@@ -670,8 +704,8 @@ void LoraOtaModule::relayReport(bool force)
     if (!force && decile == relay.lastReportDecile)
         return; // at most ~10 progress reports per session over the multi-hop path
     relay.lastReportDecile = decile;
-    sendSeedReport(relay.commander, relay.commanderChannel, relay.target, relay.state, relay.targetPhase, relay.ackedCount,
-                   total, relay.targetReject, relay.session);
+    sendSeedReport(relay.commander, relay.commanderChannel, relay.target, relay.state, relay.targetPhase, relay.ackedCount, total,
+                   relay.targetReject, relay.session);
 }
 
 bool LoraOtaModule::consumeOutput(Verify &v, const ota_common::Manifest &m, size_t n)
@@ -758,14 +792,14 @@ int32_t LoraOtaModule::runOnce()
     relayTick();
     if (rx) {
         if (Throttle::hasElapsed(lastFrameMs, SESSION_IDLE_MS)) {
-            LOG_INFO("LoRa OTA: session idle, progress kept (%u/%u)", (unsigned)rx->blocks_have(),
-                     (unsigned)rx->blocks_total());
+            LOG_INFO("LoRa OTA: session idle, progress kept (%u/%u)", (unsigned)rx->blocks_have(), (unsigned)rx->blocks_total());
             endSession();
         } else if (pendingReqLen && !requestWaitMs()) {
             sendRequestNow(pendingReq, pendingReqLen);
         } else {
             // A poll left unanswered (seeder silent or out of airtime) doubles the interval, up to a minute.
-            uint32_t interval = std::min(POLL_MAX_MS, std::max(POLL_MIN_MS, 4 * frameGapMs)) << std::min<uint8_t>(unansweredPolls, 5);
+            uint32_t interval = std::min(POLL_MAX_MS, std::max(POLL_MIN_MS, 4 * frameGapMs))
+                                << std::min<uint8_t>(unansweredPolls, 5);
             if (!pendingReqLen && Throttle::hasElapsed(lastPollMs, std::min(interval, POLL_BACKOFF_MAX_MS))) {
                 lastPollMs = millis();
                 if (unansweredPolls < 255)
@@ -775,6 +809,71 @@ int32_t LoraOtaModule::runOnce()
         }
     }
     return 1000;
+}
+
+// ---------- text commands (NodeListCmd)
+
+LoraOtaModule::TextResult LoraOtaModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key)
+{
+    if (relayActive())
+        return relay.target == target ? TextResult::SameTarget : TextResult::Busy;
+    switch (beginRelay(target, 0, TEXT_SEED_DUTY_PERMILLE)) {
+    case RelayState::Starting:
+        relay.textTo = requester;
+        memcpy(relay.textKey, key, sizeof(relay.textKey));
+        LOG_INFO("LoRa OTA: seeding staged image to 0x%08x for 0x%08x (text command)", target, requester);
+        return TextResult::Ok;
+    case RelayState::NoImage:
+        return TextResult::NoImage;
+    default:
+        return TextResult::Busy;
+    }
+}
+
+LoraOtaModule::TextResult LoraOtaModule::textSeedStop()
+{
+    if (!relayActive())
+        return TextResult::Idle;
+    relay.textTo = 0; // the !seed stop reply already tells the admin
+    relayFinish(RelayState::Cancelled);
+    return TextResult::Ok;
+}
+
+LoraOtaModule::TextResult LoraOtaModule::textInstall()
+{
+    if (staging.state() == StagingState::Installed && staging.hasManifest())
+        return TextResult::Installed;
+    if (phase == Phase::Installing || rx || relayActive())
+        return TextResult::Busy;
+    if (staging.state() != StagingState::Ready)
+        return TextResult::NotReady;
+    LOG_INFO("LoRa OTA: installing staged image on reboot (text command)");
+    installNow(TEXT_INSTALL_REBOOT_DELAY_MS);
+    return TextResult::Ok;
+}
+
+void LoraOtaModule::textStatus(char *out, size_t len) const
+{
+    static const char *const stateNames[] = {"none", "rx", "verify", "ready", "failed", "installed"};
+    static const char *const phaseNames[] = {"idle", "receiving", "verifying", "ready", "failed", "installing"};
+    size_t n = 0;
+    if (!staging.hasManifest()) {
+        n = snprintf(out, len, "OTA none");
+    } else {
+        const ota_common::Manifest &m = staging.manifest();
+        const auto s = static_cast<uint32_t>(staging.state());
+        n = snprintf(out, len, "OTA %s %.*s %lu/%lu%s", s < 6 ? stateNames[s] : "?",
+                     (int)strnlen(m.base_version, sizeof(m.base_version)), m.base_version,
+                     (unsigned long)staging.persistedCount(), (unsigned long)m.block_count, staging.seedable() ? " seed" : "");
+    }
+    const auto ph = static_cast<uint8_t>(phase);
+    if (n < len && phase != Phase::Idle)
+        n += snprintf(out + n, len - n, "\nnode %s", ph < 6 ? phaseNames[ph] : "?");
+    if (n < len && relay.state != RelayState::Idle)
+        n += snprintf(out + n, len - n, "\nseed !%08x %s %u/%u", relay.target, relayStateName(relay.state), relay.ackedCount,
+                      staging.hasManifest() ? (unsigned)staging.manifest().block_count : 0u);
+    if (n < len)
+        snprintf(out + n, len - n, "\n!seed duty %u.%u%%", TEXT_SEED_DUTY_PERMILLE / 10, TEXT_SEED_DUTY_PERMILLE % 10);
 }
 
 #endif
