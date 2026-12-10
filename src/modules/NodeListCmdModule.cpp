@@ -13,6 +13,11 @@
 #include "modules/NodeInfoModule.h"
 #endif
 
+#if defined(MESHTASTIC_LORA_OTA) && MESHTASTIC_LORA_OTA && defined(NRF52840_XXAA)
+#include "modules/LoraOta/LoraOtaModule.h"
+#define NODELISTCMD_LORA_OTA 1
+#endif
+
 #ifdef ARCH_NRF52
 #include <nrf.h>
 #include <nrf_mbr.h>
@@ -450,7 +455,23 @@ void NodeListCmdModule::handleVersion(const meshtastic_MeshPacket &mp)
                         : why & 0x8     ? "lockup"
                         : why & 0x10000 ? "wake"
                                         : "power-on";
-    snprintf(msg + n, sizeof(msg) - n, ", reset %s", cause);
+    n += snprintf(msg + n, sizeof(msg) - n, ", reset %s", cause);
+#endif
+#ifdef NODELISTCMD_LORA_OTA
+    // The image this node holds for LoRaOTA: state, version, blocks stored, and whether it can seed it onward.
+    if (loraOtaModule && n < sizeof(msg)) {
+        const lora_ota::OtaStaging &st = loraOtaModule->stagingView();
+        if (!st.hasManifest()) {
+            snprintf(msg + n, sizeof(msg) - n, "\nOTA none");
+        } else {
+            static const char *const names[] = {"none", "rx", "verify", "ready", "failed", "installed"};
+            const auto s = static_cast<uint32_t>(st.state());
+            const ota_common::Manifest &m = st.manifest();
+            snprintf(msg + n, sizeof(msg) - n, "\nOTA %s %.*s %lu/%lu%s", s < 6 ? names[s] : "?",
+                     (int)strnlen(m.base_version, sizeof(m.base_version)), m.base_version, (unsigned long)st.persistedCount(),
+                     (unsigned long)m.block_count, st.seedable() ? " seed" : "");
+        }
+    }
 #endif
     sendText(mp.from, mp.public_key.bytes, msg);
 }

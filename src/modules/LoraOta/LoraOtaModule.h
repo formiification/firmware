@@ -14,11 +14,11 @@
 
 // Fork frame types on LORA_OTA_APP, after ota-common's 1..11.
 enum class LoraOtaExtFrame : uint8_t {
-    Query = 12,      // any -> node: reply with Status (optional body: reply-to node, le32)
-    Status = 13,     // node -> asker
-    Activate = 14,   // admin -> node: install the Ready staged image (payload: sha256 + XEdDSA signature)
-    SeedTo = 15,     // admin (PKI) -> node: seed the staged image to a 0-hop neighbour
-    SeedReport = 16, // node -> admin: progress of that relay session
+    Query = 12,          // any -> node: reply with Status (optional body: reply-to node, le32)
+    Status = 13,         // node -> asker
+    Activate = 14,       // admin -> node: install the Ready staged image (payload: sha256 + XEdDSA signature)
+    SeedTo = 15,         // admin (PKI) -> node: seed the staged image to a 0-hop neighbour
+    SeedReport = 16,     // node -> admin: progress of that relay session
     QueryNeighbors = 17, // admin (PKI) -> node: broadcast a 0-hop Query whose Status goes to the reply-to node
 };
 
@@ -40,6 +40,8 @@ enum class RelayState : uint8_t {
 class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, private ota_common::IFrameOut
 {
   public:
+    /// Read-only view of the staged image, for status text (NodeListCmd !ver).
+    const lora_ota::OtaStaging &stagingView() const { return staging; }
     LoraOtaModule();
     ~LoraOtaModule(); // out of line: Verify is incomplete here
 
