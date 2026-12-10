@@ -44,7 +44,7 @@ constexpr uint32_t PACKET_OVERHEAD = 16 + 12 + 6; // header, PKI tag/nonce, Data
 // receiver; capped under the firmware's polite limit (half the EU868 duty cycle) so a relay never stalls on it.
 constexpr uint16_t RX_DUTY_DEFAULT_PERMILLE = 35, RX_DUTY_MIN_PERMILLE = 5, RX_DUTY_MAX_PERMILLE = 45;
 constexpr uint8_t RELAY_DUTY_PERMILLE = 35;     // node-to-node seed ordered by the panel (SeedTo)
-constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 10; // node-to-node seed started by the !seed text command: always 1 %
+constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 20; // node-to-node seed started by the !seed text command: always 2 %
 constexpr uint32_t POLL_BACKOFF_MAX_MS = 60 * 1000;
 constexpr uint32_t INSTALL_REBOOT_DELAY_MS = 3000;      // lets the Installing status leave the radio
 constexpr uint32_t TEXT_INSTALL_REBOOT_DELAY_MS = 8000; // the !install reply is a queued PKI text: give it time

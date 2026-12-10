@@ -513,7 +513,7 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
     if (!strcmp(cmd, "ota")) {
         if (matchCommand(arg, "help"))
             sendText(mp.from, mp.public_key.bytes,
-                     "!ota: image, seed and duty status\n!seed ID: send our image to a direct neighbour (1% airtime)\n"
+                     "!ota: image, seed and duty status\n!seed ID: send our image to a direct neighbour (2% airtime)\n"
                      "!seed stop\n!install: install a ready image and reboot");
         else {
             loraOtaModule->textStatus(msg, sizeof(msg));
@@ -542,7 +542,7 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
         }
         switch (loraOtaModule->textSeed(num, mp.from, mp.public_key.bytes)) {
         case R::Ok:
-            snprintf(msg, sizeof(msg), "OK seeding !%08x at 1%% airtime; result follows. !ota shows progress", num);
+            snprintf(msg, sizeof(msg), "OK seeding !%08x at 2%% airtime; result follows. !ota shows progress", num);
             break;
         case R::SameTarget:
             snprintf(msg, sizeof(msg), "ALREADY seeding !%08x", num);
