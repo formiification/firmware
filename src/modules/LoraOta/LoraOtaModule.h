@@ -80,8 +80,11 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
         uint32_t lastRxMs = 0;
         uint32_t lastQueryMs = 0;
         uint32_t doneMs = 0;
-        uint8_t dutyPermille = 0; // asked of the target in Start
-        NodeNum textTo = 0;       // admin who started it with !seed: told the result as text
+        uint8_t dutyPermille = 0;     // asked of the target in Start
+        uint8_t unansweredStarts = 0; // Starts sent since the target last answered
+        uint16_t resumes = 0;         // the target went silent mid-transfer and answered a re-sent Start
+        uint16_t nodeInfoPushes = 0;  // our NodeInfo sent to a silent target so it can decrypt us again
+        NodeNum textTo = 0;           // admin who started it with !seed: told the result as text
         uint8_t textKey[32] = {0};
     };
 
@@ -115,6 +118,21 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
     void installNow(uint32_t rebootDelayMs);
     TextNotify textNotify = nullptr;
     void requestKey(NodeNum peer, uint8_t channel);
+    // A busy mesh churns the node database and can drop the public key of the peer we are transferring with;
+    // PKI frames from it are then dropped before they reach us and the transfer deadlocks. Keep a copy of
+    // the peer's key (taken from its own PKI frames) and put it back if the database loses it.
+    struct KeyGuard {
+        NodeNum node = 0;
+        uint8_t key[32] = {0};
+        bool have = false;
+        uint32_t lastRestoreMs = 0;
+    };
+    void guardKey(KeyGuard &g, NodeNum node);
+    void guardKeyFrom(KeyGuard &g, const meshtastic_MeshPacket &mp);
+    void keepKey(KeyGuard &g);
+    KeyGuard rxKey, relayKey;
+    uint16_t keyRestores = 0; // since boot, both sides
+    uint16_t rxResumes = 0;   // since boot: a receive session resumed with blocks already in flash
     void noteHops(const meshtastic_MeshPacket &mp);
     int hopsTo(NodeNum peer) const;
     static uint32_t frameAirMs(size_t len);

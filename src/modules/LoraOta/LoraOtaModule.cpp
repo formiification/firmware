@@ -9,6 +9,7 @@
 #include "RadioLibInterface.h"
 #include "UptimeClock.h"
 #include "airtime.h"
+#include "gps/RTC.h"
 #include "main.h"
 #include "mesh/Throttle.h"
 #include "modules/NodeInfoModule.h"
@@ -29,8 +30,10 @@ constexpr uint32_t POLL_MAX_MS = 30 * 1000;
 constexpr uint32_t GAP_INITIAL_MS = 2000;
 constexpr uint32_t SESSION_IDLE_MS = 10 * 60 * 1000;
 constexpr size_t VERIFY_IN_STEP = 8 * 1024;
-constexpr uint8_t STATUS_VERSION = 2; // 2: via + via SNR at 116
-constexpr size_t STATUS_LEN = 121;
+// 2: via + via SNR at 116. Key restores / NodeInfo pushes / resumes appended at 121 without a version bump:
+// readers check the length, and panels that only accept versions 1-2 keep working.
+constexpr uint8_t STATUS_VERSION = 2;
+constexpr size_t STATUS_LEN = 125;
 constexpr uint32_t NEIGHBOR_QUERY_INTERVAL_MS = 30 * 1000;
 constexpr uint32_t STATUS_JITTER_MIN_MS = 300;
 constexpr uint32_t STATUS_JITTER_MAX_MS = 4000;
@@ -39,7 +42,8 @@ constexpr uint32_t RELAY_START_RETRY_MS = 60 * 1000;
 constexpr uint32_t RELAY_SILENCE_MS = 15 * 60 * 1000;
 constexpr uint32_t RELAY_VERIFY_WAIT_MS = 5 * 60 * 1000;
 constexpr uint32_t KEY_REQUEST_INTERVAL_MS = 60 * 1000;
-constexpr uint32_t PACKET_OVERHEAD = 16 + 12 + 6; // header, PKI tag/nonce, Data protobuf around our payload
+constexpr uint32_t KEY_RESTORE_INTERVAL_MS = 10 * 1000; // at most one restore of a guarded key per 10 s
+constexpr uint32_t PACKET_OVERHEAD = 16 + 12 + 6;       // header, PKI tag/nonce, Data protobuf around our payload
 // Share of airtime a transfer may take, set by the seeder in Start (byte 12, permille) and enforced by the
 // receiver; capped under the firmware's polite limit (half the EU868 duty cycle) so a relay never stalls on it.
 constexpr uint16_t RX_DUTY_DEFAULT_PERMILLE = 35, RX_DUTY_MIN_PERMILLE = 5, RX_DUTY_MAX_PERMILLE = 45;
@@ -195,6 +199,51 @@ void LoraOtaModule::requestKey(NodeNum peer, uint8_t channel)
 #endif
 }
 
+void LoraOtaModule::guardKey(KeyGuard &g, NodeNum node)
+{
+    g = KeyGuard{};
+    g.node = node;
+#if !MESHTASTIC_EXCLUDE_PKI
+    meshtastic_NodeInfoLite_public_key_t k;
+    if (node && nodeDB->copyPublicKey(node, k) && k.size == 32) {
+        memcpy(g.key, k.bytes, 32);
+        g.have = true;
+    }
+#endif
+}
+
+void LoraOtaModule::guardKeyFrom(KeyGuard &g, const meshtastic_MeshPacket &mp)
+{
+    // A PKI frame that decrypted proves the peer holds this key: the freshest copy there is.
+    if (g.node && mp.from == g.node && mp.pki_encrypted && mp.public_key.size == 32) {
+        memcpy(g.key, mp.public_key.bytes, 32);
+        g.have = true;
+    }
+}
+
+void LoraOtaModule::keepKey(KeyGuard &g)
+{
+#if !MESHTASTIC_EXCLUDE_PKI
+    if (!g.have || !g.node)
+        return;
+    meshtastic_NodeInfoLite_public_key_t k;
+    if (nodeDB->copyPublicKey(g.node, k))
+        return; // still known (a different key came from the peer's own NodeInfo: leave it alone)
+    if (g.lastRestoreMs && Throttle::isWithinTimespanMs(g.lastRestoreMs, KEY_RESTORE_INTERVAL_MS))
+        return;
+    g.lastRestoreMs = millis();
+    // AdminChannelProven: the key decrypted this peer's PKI frames in this session (AEAD), so the peer holds it.
+    nodeDB->commitRemoteKey(g.node, g.key, NodeDB::KeyCommitTrust::AdminChannelProven);
+    meshtastic_NodeInfoLite *info = nodeDB->getMeshNode(g.node);
+    uint32_t now = getValidTime(RTCQualityFromNet);
+    if (info && now && info->last_heard < now)
+        info->last_heard = now; // a re-created entry with last_heard 0 would be the next eviction victim
+    if (keyRestores < UINT16_MAX)
+        keyRestores++;
+    LOG_WARN("LoRa OTA: node database lost the key of 0x%08x mid-transfer, restored it (%u)", g.node, keyRestores);
+#endif
+}
+
 void LoraOtaModule::noteHops(const meshtastic_MeshPacket &mp)
 {
     if (mp.hop_start < mp.hop_limit)
@@ -257,6 +306,11 @@ void LoraOtaModule::sendStatus(NodeNum to, uint8_t channel, NodeNum via, int8_t 
     putLe32(p + 112, appStart());           // lets the panel check that a package fits before sending it
     putLe32(p + 116, via);                  // node whose 0-hop Query we answer (a remote neighbour query), else 0
     p[120] = static_cast<uint8_t>(viaSnrQ); // SNR of that Query here, dB * 4
+    auto sat8 = [](uint16_t v) { return static_cast<uint8_t>(v > 255 ? 255 : v); };
+    p[121] = sat8(keyRestores);          // peer keys put back into the node database (since boot)
+    p[122] = sat8(relay.nodeInfoPushes); // our NodeInfo sent to a silent relay target
+    p[123] = sat8(relay.resumes);        // relay target answered again after going silent
+    p[124] = sat8(rxResumes);            // receive sessions resumed from flash (since boot)
     sendTo(to, channel, b, sizeof(b), false);
 }
 
@@ -317,6 +371,10 @@ void LoraOtaModule::startSession(const meshtastic_MeshPacket &mp, uint8_t sessio
     rx.reset(new ota_common::OtaReceiver(staging, *this, session, &verifier));
     staging.attach(rx.get());
     phase = Phase::Receiving;
+    if (staging.state() == StagingState::Receiving && staging.persistedCount() > 0 && rxResumes < UINT16_MAX)
+        rxResumes++;
+    guardKey(rxKey, mp.from);
+    guardKeyFrom(rxKey, mp);
     LOG_INFO("LoRa OTA: session 0x%x from 0x%08x (%u admin keys)", session, seeder, (unsigned)verifier.key_count());
 }
 
@@ -324,6 +382,7 @@ void LoraOtaModule::endSession()
 {
     staging.detach();
     rx.reset();
+    rxKey = KeyGuard{};
     if (phase == Phase::Receiving)
         phase = Phase::Idle;
 }
@@ -402,6 +461,7 @@ ProcessMessage LoraOtaModule::handleReceived(const meshtastic_MeshPacket &mp)
         return ProcessMessage::STOP;
     }
     if (relayActive() && mp.from == relay.target) {
+        guardKeyFrom(relayKey, mp);
         relayFrame(h, body, bodyLen);
         return ProcessMessage::STOP;
     }
@@ -419,6 +479,7 @@ ProcessMessage LoraOtaModule::handleReceived(const meshtastic_MeshPacket &mp)
     }
     if (!rx || mp.from != seeder)
         return ProcessMessage::STOP;
+    guardKeyFrom(rxKey, mp);
 
     uint32_t now = millis();
     uint32_t gap = now - lastFrameMs;
@@ -517,6 +578,10 @@ RelayState LoraOtaModule::beginRelay(NodeNum target, uint8_t channel, uint8_t du
     relay.target = target;
     relay.channel = channel;
     relay.dutyPermille = dutyPermille;
+    relay.unansweredStarts = 0;
+    relay.resumes = 0;
+    relay.nodeInfoPushes = 0;
+    guardKey(relayKey, target);
     relay.session = (uint8_t)random(1, 256);
     relay.leaves.clear();
     relay.leaves.reserve(m.block_count);
@@ -570,6 +635,15 @@ void LoraOtaModule::relayFrame(const OtaFrameHeader &h, const uint8_t *p, size_t
     if (h.session != relay.session)
         return;
     relay.lastRxMs = millis();
+    // One unanswered Start is routine: a target pacing itself at a low duty asks for the next block less often
+    // than our 60 s re-kick. Two or more mean it really went silent mid-transfer and came back.
+    if (relay.unansweredStarts >= 2 && relay.ackedCount > 0) {
+        if (relay.resumes < UINT16_MAX)
+            relay.resumes++;
+        LOG_INFO("LoRa OTA: relay target 0x%08x answered again after %u Starts (resume %u)", relay.target, relay.unansweredStarts,
+                 relay.resumes);
+    }
+    relay.unansweredStarts = 0;
     const ota_common::Manifest &m = staging.manifest();
     switch (h.type) {
     case OtaFrameType::Request:
@@ -631,6 +705,18 @@ void LoraOtaModule::relayTick()
         (relay.lastStartMs == 0 || Throttle::hasElapsed(relay.lastStartMs, RELAY_START_RETRY_MS))) {
         const ota_common::Manifest &m = staging.manifest();
         requestKey(relay.target, relay.channel); // the first request (at SeedTo) or its answer may be lost
+        if (relay.unansweredStarts < 255)
+            relay.unansweredStarts++;
+#if !MESHTASTIC_EXCLUDE_PKI
+        // A target that lost OUR key drops our PKI frames silently and cannot ask for the key itself: after the
+        // second unanswered Start (then every fourth) send it our NodeInfo, even though we know its key.
+        if (relay.unansweredStarts >= 2 && (relay.unansweredStarts - 2) % 4 == 0 && nodeInfoModule &&
+            nodeInfoModule->sendOurNodeInfo(relay.target, true, relay.channel, true)) {
+            if (relay.nodeInfoPushes < UINT16_MAX)
+                relay.nodeInfoPushes++;
+            LOG_INFO("LoRa OTA: relay target 0x%08x silent, sent it our NodeInfo (%u)", relay.target, relay.nodeInfoPushes);
+        }
+#endif
         uint8_t f[ota_common::kFrameHeaderLen + 13];
         OtaFrameHeader h{OtaFrameType::Start, relay.session, 0, 0, 0};
         ota_common::frame_header_pack(h, f);
@@ -789,6 +875,10 @@ int32_t LoraOtaModule::runOnce()
         }
         return phase == Phase::Verifying ? 0 : 1000;
     }
+    if (rx)
+        keepKey(rxKey);
+    if (relayActive())
+        keepKey(relayKey);
     relayTick();
     if (rx) {
         if (Throttle::hasElapsed(lastFrameMs, SESSION_IDLE_MS)) {
@@ -872,6 +962,9 @@ void LoraOtaModule::textStatus(char *out, size_t len) const
     if (n < len && relay.state != RelayState::Idle)
         n += snprintf(out + n, len - n, "\nseed !%08x %s %u/%u", relay.target, relayStateName(relay.state), relay.ackedCount,
                       staging.hasManifest() ? (unsigned)staging.manifest().block_count : 0u);
+    if (n < len && (relay.resumes || relay.nodeInfoPushes || keyRestores || rxResumes))
+        n += snprintf(out + n, len - n, "\nresumes: seed %u (nodeinfo %u), rx %u; keys restored %u", relay.resumes,
+                      relay.nodeInfoPushes, rxResumes, keyRestores);
     if (n < len)
         snprintf(out + n, len - n, "\n!seed duty %u.%u%%", TEXT_SEED_DUTY_PERMILLE / 10, TEXT_SEED_DUTY_PERMILLE % 10);
 }
