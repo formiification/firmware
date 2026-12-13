@@ -1,0 +1,74 @@
+#pragma once
+// LoRa OTA pieces shared by the node module (nRF52840, stages and installs images) and the hub module (ESP32,
+// stores signed packages for other boards and seeds them to neighbours).
+
+#include "configuration.h"
+
+#if defined(MESHTASTIC_LORA_OTA) && MESHTASTIC_LORA_OTA && defined(NRF52840_XXAA)
+#define LORA_OTA_NODE 1
+#endif
+#if defined(MESHTASTIC_LORA_OTA_HUB) && MESHTASTIC_LORA_OTA_HUB && defined(ARCH_ESP32)
+#define LORA_OTA_HUB 1
+#endif
+
+#if defined(LORA_OTA_NODE) || defined(LORA_OTA_HUB)
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Fork frame types on LORA_OTA_APP, after ota-common's 1..11.
+enum class LoraOtaExtFrame : uint8_t {
+    Query = 12,          // any -> node: reply with Status (optional body: reply-to node, le32)
+    Status = 13,         // node -> asker
+    Activate = 14,       // admin -> node: install the Ready staged image (payload: sha256 + XEdDSA signature)
+    SeedTo = 15,         // admin (PKI) -> node: seed the staged image to a 0-hop neighbour
+    SeedReport = 16,     // node -> admin: progress of that relay session
+    QueryNeighbors = 17, // admin (PKI) -> node: broadcast a 0-hop Query whose Status goes to the reply-to node
+};
+
+enum class RelayState : uint8_t {
+    Idle = 0,
+    Starting = 1,
+    Transferring = 2,
+    Done = 3,
+    Verified = 4,
+    Failed = 5,
+    Aborted = 6,
+    Timeout = 7,
+    Denied = 8,
+    NoImage = 9,
+    Cancelled = 10,
+    Busy = 11,
+};
+
+namespace lora_ota
+{
+// Share of airtime a transfer may take, set by the seeder in Start (byte 12, permille) and enforced by the
+// receiver; capped under the firmware's polite limit (half the EU868 duty cycle) so a relay never stalls on it.
+constexpr uint8_t RELAY_DUTY_PERMILLE = 35;     // node-to-node seed ordered by the panel (SeedTo)
+constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 20; // node-to-node seed started by the !seed text command: always 2 %
+
+// Status frame body (after the frame header). Version 2; fields appended later keep the version: readers
+// check the length.
+constexpr uint8_t STATUS_VERSION = 2;
+constexpr size_t STATUS_LEN = 125;
+
+const char *relayStateName(RelayState s);
+
+inline void putLe16(uint8_t *p, uint16_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+}
+inline void putLe32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++)
+        p[i] = v >> (8 * i);
+}
+inline uint32_t getLe32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+} // namespace lora_ota
+
+#endif

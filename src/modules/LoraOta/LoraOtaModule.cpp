@@ -1,6 +1,6 @@
 #include "LoraOtaModule.h"
 
-#if defined(MESHTASTIC_LORA_OTA) && MESHTASTIC_LORA_OTA && defined(NRF52840_XXAA)
+#if defined(LORA_OTA_NODE)
 
 #include "MeshService.h"
 #include "NodeDB.h"
@@ -30,49 +30,18 @@ constexpr uint32_t POLL_MAX_MS = 30 * 1000;
 constexpr uint32_t GAP_INITIAL_MS = 2000;
 constexpr uint32_t SESSION_IDLE_MS = 10 * 60 * 1000;
 constexpr size_t VERIFY_IN_STEP = 8 * 1024;
-// 2: via + via SNR at 116. Key restores / NodeInfo pushes / resumes appended at 121 without a version bump:
-// readers check the length, and panels that only accept versions 1-2 keep working.
-constexpr uint8_t STATUS_VERSION = 2;
-constexpr size_t STATUS_LEN = 125;
 constexpr uint32_t NEIGHBOR_QUERY_INTERVAL_MS = 30 * 1000;
 constexpr uint32_t STATUS_JITTER_MIN_MS = 300;
 constexpr uint32_t STATUS_JITTER_MAX_MS = 4000;
-constexpr size_t FRAGMENT = 200; // leaves room for PKI overhead under the 233-byte payload cap
-constexpr uint32_t RELAY_START_RETRY_MS = 60 * 1000;
-constexpr uint32_t RELAY_SILENCE_MS = 15 * 60 * 1000;
-constexpr uint32_t RELAY_VERIFY_WAIT_MS = 5 * 60 * 1000;
 constexpr uint32_t KEY_REQUEST_INTERVAL_MS = 60 * 1000;
-constexpr uint32_t KEY_RESTORE_INTERVAL_MS = 10 * 1000; // at most one restore of a guarded key per 10 s
-constexpr uint32_t PACKET_OVERHEAD = 16 + 12 + 6;       // header, PKI tag/nonce, Data protobuf around our payload
-// Share of airtime a transfer may take, set by the seeder in Start (byte 12, permille) and enforced by the
-// receiver; capped under the firmware's polite limit (half the EU868 duty cycle) so a relay never stalls on it.
+constexpr uint32_t PACKET_OVERHEAD = 16 + 12 + 6; // header, PKI tag/nonce, Data protobuf around our payload
+// Receiver side of the airtime share the seeder asks for in Start (OtaProtocol.h): default and clamp.
 constexpr uint16_t RX_DUTY_DEFAULT_PERMILLE = 35, RX_DUTY_MIN_PERMILLE = 5, RX_DUTY_MAX_PERMILLE = 45;
-constexpr uint8_t RELAY_DUTY_PERMILLE = 35;     // node-to-node seed ordered by the panel (SeedTo)
-constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 20; // node-to-node seed started by the !seed text command: always 2 %
 constexpr uint32_t POLL_BACKOFF_MAX_MS = 60 * 1000;
 constexpr uint32_t INSTALL_REBOOT_DELAY_MS = 3000;      // lets the Installing status leave the radio
 constexpr uint32_t TEXT_INSTALL_REBOOT_DELAY_MS = 8000; // the !install reply is a queued PKI text: give it time
 const char ACTIVATE_TAG[] = "LOTA-ACTIVATE";
-
-void putLe16(uint8_t *p, uint16_t v)
-{
-    p[0] = v;
-    p[1] = v >> 8;
-}
-void putLe32(uint8_t *p, uint32_t v)
-{
-    for (int i = 0; i < 4; i++)
-        p[i] = v >> (8 * i);
-}
 } // namespace
-
-static const char *relayStateName(RelayState s)
-{
-    static const char *const names[] = {"idle",    "starting", "sending", "sent",     "verified", "failed",
-                                        "aborted", "timeout",  "refused", "no-image", "stopped",  "busy"};
-    const auto i = static_cast<uint8_t>(s);
-    return i < sizeof(names) / sizeof(names[0]) ? names[i] : "?";
-}
 
 struct LoraOtaModule::Verify {
     ota_unxz *dec = nullptr;
@@ -196,51 +165,6 @@ void LoraOtaModule::requestKey(NodeNum peer, uint8_t channel)
 #else
     (void)peer;
     (void)channel;
-#endif
-}
-
-void LoraOtaModule::guardKey(KeyGuard &g, NodeNum node)
-{
-    g = KeyGuard{};
-    g.node = node;
-#if !MESHTASTIC_EXCLUDE_PKI
-    meshtastic_NodeInfoLite_public_key_t k;
-    if (node && nodeDB->copyPublicKey(node, k) && k.size == 32) {
-        memcpy(g.key, k.bytes, 32);
-        g.have = true;
-    }
-#endif
-}
-
-void LoraOtaModule::guardKeyFrom(KeyGuard &g, const meshtastic_MeshPacket &mp)
-{
-    // A PKI frame that decrypted proves the peer holds this key: the freshest copy there is.
-    if (g.node && mp.from == g.node && mp.pki_encrypted && mp.public_key.size == 32) {
-        memcpy(g.key, mp.public_key.bytes, 32);
-        g.have = true;
-    }
-}
-
-void LoraOtaModule::keepKey(KeyGuard &g)
-{
-#if !MESHTASTIC_EXCLUDE_PKI
-    if (!g.have || !g.node)
-        return;
-    meshtastic_NodeInfoLite_public_key_t k;
-    if (nodeDB->copyPublicKey(g.node, k))
-        return; // still known (a different key came from the peer's own NodeInfo: leave it alone)
-    if (g.lastRestoreMs && Throttle::isWithinTimespanMs(g.lastRestoreMs, KEY_RESTORE_INTERVAL_MS))
-        return;
-    g.lastRestoreMs = millis();
-    // AdminChannelProven: the key decrypted this peer's PKI frames in this session (AEAD), so the peer holds it.
-    nodeDB->commitRemoteKey(g.node, g.key, NodeDB::KeyCommitTrust::AdminChannelProven);
-    meshtastic_NodeInfoLite *info = nodeDB->getMeshNode(g.node);
-    uint32_t now = getValidTime(RTCQualityFromNet);
-    if (info && now && info->last_heard < now)
-        info->last_heard = now; // a re-created entry with last_heard 0 would be the next eviction victim
-    if (keyRestores < UINT16_MAX)
-        keyRestores++;
-    LOG_WARN("LoRa OTA: node database lost the key of 0x%08x mid-transfer, restored it (%u)", g.node, keyRestores);
 #endif
 }
 
@@ -373,8 +297,8 @@ void LoraOtaModule::startSession(const meshtastic_MeshPacket &mp, uint8_t sessio
     phase = Phase::Receiving;
     if (staging.state() == StagingState::Receiving && staging.persistedCount() > 0 && rxResumes < UINT16_MAX)
         rxResumes++;
-    guardKey(rxKey, mp.from);
-    guardKeyFrom(rxKey, mp);
+    rxKey.reset(mp.from);
+    rxKey.from(mp);
     LOG_INFO("LoRa OTA: session 0x%x from 0x%08x (%u admin keys)", session, seeder, (unsigned)verifier.key_count());
 }
 
@@ -382,7 +306,7 @@ void LoraOtaModule::endSession()
 {
     staging.detach();
     rx.reset();
-    rxKey = KeyGuard{};
+    rxKey = lora_ota::KeyGuard{};
     if (phase == Phase::Receiving)
         phase = Phase::Idle;
 }
@@ -461,8 +385,8 @@ ProcessMessage LoraOtaModule::handleReceived(const meshtastic_MeshPacket &mp)
         return ProcessMessage::STOP;
     }
     if (relayActive() && mp.from == relay.target) {
-        guardKeyFrom(relayKey, mp);
-        relayFrame(h, body, bodyLen);
+        relayKey.from(mp);
+        relay.frame(h, body, bodyLen);
         return ProcessMessage::STOP;
     }
 
@@ -479,7 +403,7 @@ ProcessMessage LoraOtaModule::handleReceived(const meshtastic_MeshPacket &mp)
     }
     if (!rx || mp.from != seeder)
         return ProcessMessage::STOP;
-    guardKeyFrom(rxKey, mp);
+    rxKey.from(mp);
 
     uint32_t now = millis();
     uint32_t gap = now - lastFrameMs;
@@ -533,7 +457,7 @@ void LoraOtaModule::installNow(uint32_t rebootDelayMs)
 
 bool LoraOtaModule::relayActive() const
 {
-    return relay.state == RelayState::Starting || relay.state == RelayState::Transferring || relay.state == RelayState::Done;
+    return relay.active();
 }
 
 void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t *p, size_t n)
@@ -545,11 +469,11 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
         refusal = RelayState::Denied;
     else if (target == 0) {
         if (relayActive())
-            relayFinish(RelayState::Cancelled);
+            relay.finish(RelayState::Cancelled);
         return;
     } else if (relayActive() && target == relay.target) {
-        relay.commander = mp.from;
-        relay.commanderChannel = mp.channel;
+        relayCtl.commander = mp.from;
+        relayCtl.commanderChannel = mp.channel;
         relayReport(true);
         return;
     }
@@ -560,8 +484,8 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
         sendSeedReport(mp.from, mp.channel, target, refusal, 0xFF, 0, 0, 0, 0);
         return;
     }
-    relay.commander = mp.from;
-    relay.commanderChannel = mp.channel;
+    relayCtl.commander = mp.from;
+    relayCtl.commanderChannel = mp.channel;
     LOG_INFO("LoRa OTA: seeding staged image to 0x%08x for 0x%08x", target, mp.from);
     relayReport(true);
 }
@@ -572,195 +496,47 @@ RelayState LoraOtaModule::beginRelay(NodeNum target, uint8_t channel, uint8_t du
         return RelayState::Busy;
     if (!staging.seedable() || target == 0 || target == nodeDB->getNodeNum())
         return RelayState::NoImage;
-    relay.commander = 0;
-    relay.textTo = 0;
-    const ota_common::Manifest &m = staging.manifest();
-    relay.target = target;
-    relay.channel = channel;
-    relay.dutyPermille = dutyPermille;
-    relay.unansweredStarts = 0;
-    relay.resumes = 0;
-    relay.nodeInfoPushes = 0;
-    guardKey(relayKey, target);
-    relay.session = (uint8_t)random(1, 256);
-    relay.leaves.clear();
-    relay.leaves.reserve(m.block_count);
-    const uint8_t *payload = reinterpret_cast<const uint8_t *>(staging.stagingStart());
-    for (uint32_t off = 0; off < m.payload_length; off += m.block_size) {
-        uint32_t blen = off + m.block_size <= m.payload_length ? m.block_size : m.payload_length - off;
-        relay.leaves.push_back(ota_common::hash_leaf(payload + off, blen));
-    }
-    relay.acked.assign(m.block_count, false);
-    relay.ackedCount = 0;
-    relay.targetPhase = 0xFF;
-    relay.targetReject = 0;
-    relay.lastReportDecile = 0;
-    relay.state = RelayState::Starting;
-    relay.startedMs = relay.lastRxMs = millis();
-    relay.lastStartMs = 0;
-    relay.doneMs = 0;
-    requestKey(target, channel); // relay frames to the target are DMs too
+    relayCtl = RelayCtl{};
+    if (!relay.begin(target, channel, dutyPermille, &stagingSource))
+        return RelayState::NoImage;
+    relayKey.reset(target);
     setIntervalFromNow(0);
     return RelayState::Starting;
 }
 
-void LoraOtaModule::relaySendUnit(uint8_t type, uint16_t index, const uint8_t *data, size_t len)
+bool LoraOtaModule::StagingSource::read(uint32_t off, uint8_t *buf, size_t len)
 {
-    uint8_t f[ota_common::kFrameHeaderLen + FRAGMENT];
-    if (len == 0) {
-        sendSimple(relay.target, relay.channel, type, relay.session, index, true);
-        return;
-    }
-    for (size_t off = 0; off < len; off += FRAGMENT) {
-        size_t n = len - off < FRAGMENT ? len - off : FRAGMENT;
-        OtaFrameHeader h{static_cast<OtaFrameType>(type), relay.session, index, (uint16_t)off, (uint16_t)len};
-        ota_common::frame_header_pack(h, f);
-        memcpy(f + ota_common::kFrameHeaderLen, data + off, n);
-        sendTo(relay.target, relay.channel, f, ota_common::kFrameHeaderLen + n, true);
-    }
+    const ota_common::Manifest &m = st_.manifest();
+    if (off + len > m.payload_length)
+        return false;
+    memcpy(buf, reinterpret_cast<const uint8_t *>(st_.stagingStart()) + off, len);
+    return true;
 }
 
-void LoraOtaModule::relayFrame(const OtaFrameHeader &h, const uint8_t *p, size_t n)
+void LoraOtaModule::seedSend(NodeNum to, uint8_t channel, const uint8_t *data, size_t len)
 {
-    uint8_t type = static_cast<uint8_t>(h.type);
-    if (type == static_cast<uint8_t>(LoraOtaExtFrame::Status)) {
-        if (n >= 4) {
-            relay.targetPhase = p[1];
-            relay.targetReject = p[3];
-            if (relay.state == RelayState::Done && (p[1] == 3 || p[1] == 4))
-                relayFinish(p[1] == 3 ? RelayState::Verified : RelayState::Failed);
-        }
-        return;
-    }
-    if (h.session != relay.session)
-        return;
-    relay.lastRxMs = millis();
-    // One unanswered Start is routine: a target pacing itself at a low duty asks for the next block less often
-    // than our 60 s re-kick. Two or more mean it really went silent mid-transfer and came back.
-    if (relay.unansweredStarts >= 2 && relay.ackedCount > 0) {
-        if (relay.resumes < UINT16_MAX)
-            relay.resumes++;
-        LOG_INFO("LoRa OTA: relay target 0x%08x answered again after %u Starts (resume %u)", relay.target, relay.unansweredStarts,
-                 relay.resumes);
-    }
-    relay.unansweredStarts = 0;
-    const ota_common::Manifest &m = staging.manifest();
-    switch (h.type) {
-    case OtaFrameType::Request:
-        if (relay.state == RelayState::Starting)
-            relay.state = RelayState::Transferring;
-        if (!airTime->isTxAllowedAirUtil()) {
-            LOG_DEBUG("LoRa OTA: relay paused, airtime budget used"); // the target re-requests after its poll
-            return;
-        }
-        if (h.index == ota_common::kIndexManifest) {
-            uint8_t unit[sizeof(ota_common::Manifest) + 64];
-            memcpy(unit, &m, sizeof(m));
-            memcpy(unit + sizeof(m), staging.signature(), 64);
-            relaySendUnit(static_cast<uint8_t>(OtaFrameType::Manifest), h.index, unit, sizeof(unit));
-        } else if (h.index < m.block_count) {
-            std::vector<ota_common::Hash256> proof = ota_common::merkle_proof(relay.leaves, h.index);
-            relaySendUnit(static_cast<uint8_t>(OtaFrameType::Proof), h.index, reinterpret_cast<const uint8_t *>(proof.data()),
-                          proof.size() * sizeof(ota_common::Hash256));
-            uint32_t off = (uint32_t)h.index * m.block_size;
-            uint32_t blen = off + m.block_size <= m.payload_length ? m.block_size : m.payload_length - off;
-            relaySendUnit(static_cast<uint8_t>(OtaFrameType::Block), h.index,
-                          reinterpret_cast<const uint8_t *>(staging.stagingStart()) + off, blen);
-        }
-        break;
-    case OtaFrameType::Ack:
-        if (h.index < relay.acked.size() && !relay.acked[h.index]) {
-            relay.acked[h.index] = true;
-            relay.ackedCount++;
-            relayReport(false);
-        }
-        break;
-    case OtaFrameType::Done:
-        relay.ackedCount = m.block_count;
-        relay.state = RelayState::Done;
-        relay.doneMs = millis();
-        relayReport(true);
-        break;
-    case OtaFrameType::Abort:
-        relayFinish(RelayState::Aborted);
-        break;
-    default:
-        break;
-    }
+    sendTo(to, channel, data, len, true);
 }
 
-void LoraOtaModule::relayTick()
+bool LoraOtaModule::seedPushNodeInfo(NodeNum to, uint8_t channel)
 {
-    if (!relayActive())
-        return;
-    if (!airTime->isTxAllowedAirUtil()) {
-        relay.lastRxMs = millis(); // our own pause: do not count it as target silence
-        return;
-    }
-    if (relay.state == RelayState::Transferring && Throttle::hasElapsed(relay.lastRxMs, 60 * 1000) &&
-        Throttle::hasElapsed(relay.lastStartMs, 60 * 1000)) {
-        relay.state = RelayState::Starting; // target may have closed its idle session: re-kick, it resumes from flash
-    }
-    if (relay.state == RelayState::Starting &&
-        (relay.lastStartMs == 0 || Throttle::hasElapsed(relay.lastStartMs, RELAY_START_RETRY_MS))) {
-        const ota_common::Manifest &m = staging.manifest();
-        requestKey(relay.target, relay.channel); // the first request (at SeedTo) or its answer may be lost
-        if (relay.unansweredStarts < 255)
-            relay.unansweredStarts++;
 #if !MESHTASTIC_EXCLUDE_PKI
-        // A target that lost OUR key drops our PKI frames silently and cannot ask for the key itself: after the
-        // second unanswered Start (then every fourth) send it our NodeInfo, even though we know its key.
-        if (relay.unansweredStarts >= 2 && (relay.unansweredStarts - 2) % 4 == 0 && nodeInfoModule &&
-            nodeInfoModule->sendOurNodeInfo(relay.target, true, relay.channel, true)) {
-            if (relay.nodeInfoPushes < UINT16_MAX)
-                relay.nodeInfoPushes++;
-            LOG_INFO("LoRa OTA: relay target 0x%08x silent, sent it our NodeInfo (%u)", relay.target, relay.nodeInfoPushes);
-        }
+    return nodeInfoModule && nodeInfoModule->sendOurNodeInfo(to, true, channel, true);
+#else
+    (void)to;
+    (void)channel;
+    return false;
 #endif
-        uint8_t f[ota_common::kFrameHeaderLen + 13];
-        OtaFrameHeader h{OtaFrameType::Start, relay.session, 0, 0, 0};
-        ota_common::frame_header_pack(h, f);
-        uint8_t *b = f + ota_common::kFrameHeaderLen;
-        putLe16(b, m.block_size);
-        putLe16(b + 2, m.block_count);
-        putLe32(b + 4, m.payload_length);
-        putLe16(b + 8, sizeof(ota_common::Manifest));
-        putLe16(b + 10, 64);
-        b[12] = relay.dutyPermille; // the target paces its requests to this
-        sendTo(relay.target, relay.channel, f, sizeof(f), true);
-        relay.lastStartMs = millis();
-    }
-    if (relay.state == RelayState::Done) {
-        if (Throttle::hasElapsed(relay.doneMs, RELAY_VERIFY_WAIT_MS))
-            return relayFinish(RelayState::Done); // verified state unknown; the panel can query the target
-        if (Throttle::hasElapsed(relay.doneMs, 30 * 1000) &&
-            (relay.lastQueryMs == 0 || Throttle::hasElapsed(relay.lastQueryMs, 60 * 1000))) {
-            sendSimple(relay.target, relay.channel, static_cast<uint8_t>(LoraOtaExtFrame::Query), relay.session, 0, true);
-            relay.lastQueryMs = millis();
-        }
-        return;
-    }
-    if (Throttle::hasElapsed(relay.lastRxMs, RELAY_SILENCE_MS))
-        relayFinish(RelayState::Timeout);
 }
 
-void LoraOtaModule::relayFinish(RelayState s)
+void LoraOtaModule::seedFinished(RelayState s)
 {
-    if (s == RelayState::Cancelled || s == RelayState::Timeout)
-        sendSimple(relay.target, relay.channel, static_cast<uint8_t>(OtaFrameType::Abort), relay.session, 0, true);
-    relay.state = s;
-    relay.leaves.clear();
-    relay.leaves.shrink_to_fit();
-    relay.acked.clear();
-    relay.acked.shrink_to_fit();
-    LOG_INFO("LoRa OTA: relay to 0x%08x finished (%u)", relay.target, (unsigned)s);
     relayReport(true);
-    if (relay.textTo && textNotify) {
+    if (relayCtl.textTo && textNotify) {
         char msg[96];
-        snprintf(msg, sizeof(msg), "OTA seed !%08x %s %u/%u", relay.target, relayStateName(s), relay.ackedCount,
-                 staging.hasManifest() ? (unsigned)staging.manifest().block_count : 0u);
-        textNotify(relay.textTo, relay.textKey, msg);
-        relay.textTo = 0;
+        snprintf(msg, sizeof(msg), "OTA seed !%08x %s %u/%u", relay.target, relayStateName(s), relay.ackedCount, relay.total());
+        textNotify(relayCtl.textTo, relayCtl.textKey, msg);
+        relayCtl.textTo = 0;
     }
 }
 
@@ -783,15 +559,15 @@ void LoraOtaModule::sendSeedReport(NodeNum to, uint8_t channel, NodeNum target, 
 
 void LoraOtaModule::relayReport(bool force)
 {
-    if (!relay.commander)
+    if (!relayCtl.commander)
         return;
-    const uint16_t total = staging.hasManifest() ? staging.manifest().block_count : 0;
+    const uint16_t total = relay.total();
     uint8_t decile = total ? (uint8_t)(relay.ackedCount * 10 / total) : 0;
-    if (!force && decile == relay.lastReportDecile)
+    if (!force && decile == relayCtl.lastReportDecile)
         return; // at most ~10 progress reports per session over the multi-hop path
-    relay.lastReportDecile = decile;
-    sendSeedReport(relay.commander, relay.commanderChannel, relay.target, relay.state, relay.targetPhase, relay.ackedCount, total,
-                   relay.targetReject, relay.session);
+    relayCtl.lastReportDecile = decile;
+    sendSeedReport(relayCtl.commander, relayCtl.commanderChannel, relay.target, relay.state, relay.targetPhase, relay.ackedCount,
+                   total, relay.targetReject, relay.session);
 }
 
 bool LoraOtaModule::consumeOutput(Verify &v, const ota_common::Manifest &m, size_t n)
@@ -875,11 +651,11 @@ int32_t LoraOtaModule::runOnce()
         }
         return phase == Phase::Verifying ? 0 : 1000;
     }
-    if (rx)
-        keepKey(rxKey);
-    if (relayActive())
-        keepKey(relayKey);
-    relayTick();
+    if (rx && rxKey.keep() && keyRestores < UINT16_MAX)
+        keyRestores++;
+    if (relayActive() && relayKey.keep() && keyRestores < UINT16_MAX)
+        keyRestores++;
+    relay.tick();
     if (rx) {
         if (Throttle::hasElapsed(lastFrameMs, SESSION_IDLE_MS)) {
             LOG_INFO("LoRa OTA: session idle, progress kept (%u/%u)", (unsigned)rx->blocks_have(), (unsigned)rx->blocks_total());
@@ -909,8 +685,8 @@ LoraOtaModule::TextResult LoraOtaModule::textSeed(NodeNum target, NodeNum reques
         return relay.target == target ? TextResult::SameTarget : TextResult::Busy;
     switch (beginRelay(target, 0, TEXT_SEED_DUTY_PERMILLE)) {
     case RelayState::Starting:
-        relay.textTo = requester;
-        memcpy(relay.textKey, key, sizeof(relay.textKey));
+        relayCtl.textTo = requester;
+        memcpy(relayCtl.textKey, key, sizeof(relayCtl.textKey));
         LOG_INFO("LoRa OTA: seeding staged image to 0x%08x for 0x%08x (text command)", target, requester);
         return TextResult::Ok;
     case RelayState::NoImage:
@@ -924,8 +700,8 @@ LoraOtaModule::TextResult LoraOtaModule::textSeedStop()
 {
     if (!relayActive())
         return TextResult::Idle;
-    relay.textTo = 0; // the !seed stop reply already tells the admin
-    relayFinish(RelayState::Cancelled);
+    relayCtl.textTo = 0; // the !seed stop reply already tells the admin
+    relay.finish(RelayState::Cancelled);
     return TextResult::Ok;
 }
 
@@ -940,6 +716,27 @@ LoraOtaModule::TextResult LoraOtaModule::textInstall()
     LOG_INFO("LoRa OTA: installing staged image on reboot (text command)");
     installNow(TEXT_INSTALL_REBOOT_DELAY_MS);
     return TextResult::Ok;
+}
+
+const char *LoraOtaModule::helpText()
+{
+    return "!ota: image, seed and duty status\n!seed ID: send our image to a direct neighbour (2% airtime)\n"
+           "!seed stop\n!install: install a ready image and reboot";
+}
+
+void LoraOtaModule::verLine(char *out, size_t len) const
+{
+    // The image this node holds for LoRaOTA: state, version, blocks stored, and whether it can seed it onward.
+    if (!staging.hasManifest()) {
+        snprintf(out, len, "\nOTA none");
+        return;
+    }
+    static const char *const names[] = {"none", "rx", "verify", "ready", "failed", "installed"};
+    const auto s = static_cast<uint32_t>(staging.state());
+    const ota_common::Manifest &m = staging.manifest();
+    snprintf(out, len, "\nOTA %s %.*s %lu/%lu%s", s < 6 ? names[s] : "?", (int)strnlen(m.base_version, sizeof(m.base_version)),
+             m.base_version, (unsigned long)staging.persistedCount(), (unsigned long)m.block_count,
+             staging.seedable() ? " seed" : "");
 }
 
 void LoraOtaModule::textStatus(char *out, size_t len) const
@@ -961,7 +758,7 @@ void LoraOtaModule::textStatus(char *out, size_t len) const
         n += snprintf(out + n, len - n, "\nnode %s", ph < 6 ? phaseNames[ph] : "?");
     if (n < len && relay.state != RelayState::Idle)
         n += snprintf(out + n, len - n, "\nseed !%08x %s %u/%u", relay.target, relayStateName(relay.state), relay.ackedCount,
-                      staging.hasManifest() ? (unsigned)staging.manifest().block_count : 0u);
+                      (unsigned)relay.total());
     if (n < len && (relay.resumes || relay.nodeInfoPushes || keyRestores || rxResumes))
         n += snprintf(out + n, len - n, "\nresumes: seed %u (nodeinfo %u), rx %u; keys restored %u", relay.resumes,
                       relay.nodeInfoPushes, rxResumes, keyRestores);

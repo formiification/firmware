@@ -1,0 +1,98 @@
+#pragma once
+// Sender side of a LoRa OTA transfer to one 0-hop neighbour: Start, answers to the target's Requests (manifest,
+// merkle proof + block), Acks, Done, re-kicks after silence. The target paces the transfer; the image comes from
+// a SeedSource (the node's staged image in flash, or a package file on a hub).
+
+#include "OtaProtocol.h"
+
+#if defined(LORA_OTA_NODE) || defined(LORA_OTA_HUB)
+
+#include "MeshTypes.h"
+#include "ota_common/manifest.h"
+#include "ota_common/merkle.h"
+#include "ota_common/transport.h"
+#include <vector>
+
+namespace lora_ota
+{
+
+class SeedSource
+{
+  public:
+    virtual ~SeedSource() = default;
+    virtual const ota_common::Manifest &manifest() const = 0;
+    virtual const uint8_t *signature() const = 0; // 64 bytes
+    virtual bool read(uint32_t off, uint8_t *buf, size_t len) = 0;
+};
+
+class SeederHost
+{
+  public:
+    virtual ~SeederHost() = default;
+    virtual void seedSend(NodeNum to, uint8_t channel, const uint8_t *data, size_t len) = 0; // 0-hop DM
+    virtual void seedNeedKey(NodeNum to, uint8_t channel) = 0;      // NodeInfo exchange if we lack its key
+    virtual bool seedPushNodeInfo(NodeNum to, uint8_t channel) = 0; // our NodeInfo, even if we know its key
+    virtual void seedProgress(bool force) = 0;                      // acked count or state changed
+    virtual void seedFinished(RelayState s) = 0;
+};
+
+// A peer's public key kept for the length of a transfer. A busy mesh churns the node database and can drop it;
+// PKI frames from the peer are then dropped before they reach us and the transfer deadlocks. keep() puts it back.
+struct KeyGuard {
+    NodeNum node = 0;
+    uint8_t key[32] = {0};
+    bool have = false;
+    uint32_t lastRestoreMs = 0;
+    void reset(NodeNum n);                      // take the key from the node database
+    void from(const meshtastic_MeshPacket &mp); // a decrypted PKI frame from the peer: the freshest copy
+    bool keep();                                // true when the key had to be restored
+};
+
+class Seeder
+{
+  public:
+    explicit Seeder(SeederHost &host) : host_(host) {}
+
+    // Leaves are hashed here (reads every block once); false if the source cannot be read.
+    bool begin(NodeNum target, uint8_t channel, uint8_t dutyPermille, SeedSource *src);
+    bool active() const
+    {
+        return state == RelayState::Starting || state == RelayState::Transferring || state == RelayState::Done;
+    }
+    void frame(const ota_common::OtaFrameHeader &h, const uint8_t *p, size_t n);
+    void tick();
+    void finish(RelayState s); // also tells the host
+    uint16_t total() const { return src_ ? src_->manifest().block_count : 0; }
+    const SeedSource *source() const { return src_; }
+
+    NodeNum target = 0;
+    uint8_t channel = 0;
+    uint8_t session = 0;
+    RelayState state = RelayState::Idle;
+    uint16_t ackedCount = 0;
+    uint8_t targetPhase = 0xFF;
+    uint8_t targetReject = 0;
+    uint8_t dutyPermille = 0;     // asked of the target in Start
+    uint8_t unansweredStarts = 0; // Starts sent since the target last answered
+    uint16_t resumes = 0;         // the target went silent mid-transfer and answered a re-sent Start
+    uint16_t nodeInfoPushes = 0;  // our NodeInfo sent to a silent target so it can decrypt us again
+    uint32_t startedMs = 0;
+
+  private:
+    void sendUnit(uint8_t type, uint16_t index, const uint8_t *data, size_t len);
+    void sendSimple(uint8_t type, uint16_t index);
+
+    SeederHost &host_;
+    SeedSource *src_ = nullptr;
+    std::vector<ota_common::Hash256> leaves_;
+    std::vector<bool> acked_;
+    std::vector<uint8_t> block_;
+    uint32_t lastStartMs_ = 0;
+    uint32_t lastRxMs_ = 0;
+    uint32_t lastQueryMs_ = 0;
+    uint32_t doneMs_ = 0;
+};
+
+} // namespace lora_ota
+
+#endif

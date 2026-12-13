@@ -1,8 +1,11 @@
 #pragma once
 #include "configuration.h"
 
-#if defined(MESHTASTIC_LORA_OTA) && MESHTASTIC_LORA_OTA && defined(NRF52840_XXAA)
+#include "OtaProtocol.h"
 
+#if defined(LORA_OTA_NODE)
+
+#include "OtaSeeder.h"
 #include "OtaStaging.h"
 #include "SinglePortModule.h"
 #include "concurrency/OSThread.h"
@@ -12,32 +15,10 @@
 #include <memory>
 #include <vector>
 
-// Fork frame types on LORA_OTA_APP, after ota-common's 1..11.
-enum class LoraOtaExtFrame : uint8_t {
-    Query = 12,          // any -> node: reply with Status (optional body: reply-to node, le32)
-    Status = 13,         // node -> asker
-    Activate = 14,       // admin -> node: install the Ready staged image (payload: sha256 + XEdDSA signature)
-    SeedTo = 15,         // admin (PKI) -> node: seed the staged image to a 0-hop neighbour
-    SeedReport = 16,     // node -> admin: progress of that relay session
-    QueryNeighbors = 17, // admin (PKI) -> node: broadcast a 0-hop Query whose Status goes to the reply-to node
-};
-
-enum class RelayState : uint8_t {
-    Idle = 0,
-    Starting = 1,
-    Transferring = 2,
-    Done = 3,
-    Verified = 4,
-    Failed = 5,
-    Aborted = 6,
-    Timeout = 7,
-    Denied = 8,
-    NoImage = 9,
-    Cancelled = 10,
-    Busy = 11,
-};
-
-class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, private ota_common::IFrameOut
+class LoraOtaModule : public SinglePortModule,
+                      private concurrency::OSThread,
+                      private ota_common::IFrameOut,
+                      private lora_ota::SeederHost
 {
   public:
     /// Read-only view of the staged image, for status text (NodeListCmd !ver).
@@ -45,13 +26,15 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
 
     // Text-command entry points (NodeListCmd !ota/!seed/!install). The caller has already checked that the
     // request is a PKI DM from an admin key; replies and the end-of-seed notice go back as PKI text.
-    enum class TextResult : uint8_t { Ok, Busy, NoImage, NotReady, Installed, SameTarget, Idle };
+    enum class TextResult : uint8_t { Ok, Busy, NoImage, NotReady, Installed, SameTarget, Idle, Unsupported };
     using TextNotify = void (*)(NodeNum to, const uint8_t *key, const char *text);
     void setTextNotify(TextNotify fn) { textNotify = fn; }
     TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key);
     TextResult textSeedStop();
     TextResult textInstall();
     void textStatus(char *out, size_t len) const;
+    void verLine(char *out, size_t len) const; // the !ver line: the image this node holds
+    static const char *helpText();
     LoraOtaModule();
     ~LoraOtaModule(); // out of line: Verify is incomplete here
 
@@ -62,31 +45,34 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
   private:
     enum class Phase : uint8_t { Idle = 0, Receiving = 1, Verifying = 2, Ready = 3, Failed = 4, Installing = 5 };
 
-    struct Relay {
-        NodeNum target = 0;
-        uint8_t channel = 0;
-        uint8_t session = 0;
+    // Who ordered the relay (panel SeedTo or !seed text command) and what was reported to them.
+    struct RelayCtl {
         NodeNum commander = 0;
         uint8_t commanderChannel = 0;
-        RelayState state = RelayState::Idle;
-        std::vector<ota_common::Hash256> leaves;
-        std::vector<bool> acked;
-        uint16_t ackedCount = 0;
-        uint8_t targetPhase = 0xFF;
-        uint8_t targetReject = 0;
         uint8_t lastReportDecile = 0;
-        uint32_t startedMs = 0;
-        uint32_t lastStartMs = 0;
-        uint32_t lastRxMs = 0;
-        uint32_t lastQueryMs = 0;
-        uint32_t doneMs = 0;
-        uint8_t dutyPermille = 0;     // asked of the target in Start
-        uint8_t unansweredStarts = 0; // Starts sent since the target last answered
-        uint16_t resumes = 0;         // the target went silent mid-transfer and answered a re-sent Start
-        uint16_t nodeInfoPushes = 0;  // our NodeInfo sent to a silent target so it can decrypt us again
-        NodeNum textTo = 0;           // admin who started it with !seed: told the result as text
+        NodeNum textTo = 0; // admin who started it with !seed: told the result as text
         uint8_t textKey[32] = {0};
+    } relayCtl;
+
+    // The staged image (flash-mapped) as the relay's source.
+    class StagingSource final : public lora_ota::SeedSource
+    {
+      public:
+        explicit StagingSource(const lora_ota::OtaStaging &st) : st_(st) {}
+        const ota_common::Manifest &manifest() const override { return st_.manifest(); }
+        const uint8_t *signature() const override { return st_.signature(); }
+        bool read(uint32_t off, uint8_t *buf, size_t len) override;
+
+      private:
+        const lora_ota::OtaStaging &st_;
     };
+
+    // SeederHost
+    void seedSend(NodeNum to, uint8_t channel, const uint8_t *data, size_t len) override;
+    void seedNeedKey(NodeNum to, uint8_t channel) override { requestKey(to, channel); }
+    bool seedPushNodeInfo(NodeNum to, uint8_t channel) override;
+    void seedProgress(bool force) override { relayReport(force); }
+    void seedFinished(RelayState s) override;
 
     void send_frame(const uint8_t *data, size_t len) override;
     void sendTo(NodeNum to, uint8_t channel, const uint8_t *data, size_t len, bool zeroHop);
@@ -106,10 +92,6 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
 
     void handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t *p, size_t n);
     void handleActivate(const meshtastic_MeshPacket &mp, const uint8_t *p, size_t n);
-    void relayFrame(const ota_common::OtaFrameHeader &h, const uint8_t *p, size_t n);
-    void relaySendUnit(uint8_t type, uint16_t index, const uint8_t *data, size_t len);
-    void relayTick();
-    void relayFinish(RelayState s);
     void relayReport(bool force);
     void sendSeedReport(NodeNum to, uint8_t channel, NodeNum target, RelayState state, uint8_t targetPhase, uint16_t acked,
                         uint16_t total, uint8_t reject, uint8_t session);
@@ -118,21 +100,9 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
     void installNow(uint32_t rebootDelayMs);
     TextNotify textNotify = nullptr;
     void requestKey(NodeNum peer, uint8_t channel);
-    // A busy mesh churns the node database and can drop the public key of the peer we are transferring with;
-    // PKI frames from it are then dropped before they reach us and the transfer deadlocks. Keep a copy of
-    // the peer's key (taken from its own PKI frames) and put it back if the database loses it.
-    struct KeyGuard {
-        NodeNum node = 0;
-        uint8_t key[32] = {0};
-        bool have = false;
-        uint32_t lastRestoreMs = 0;
-    };
-    void guardKey(KeyGuard &g, NodeNum node);
-    void guardKeyFrom(KeyGuard &g, const meshtastic_MeshPacket &mp);
-    void keepKey(KeyGuard &g);
-    KeyGuard rxKey, relayKey;
-    uint16_t keyRestores = 0; // since boot, both sides
-    uint16_t rxResumes = 0;   // since boot: a receive session resumed with blocks already in flash
+    lora_ota::KeyGuard rxKey, relayKey; // peer keys kept for the transfer, see OtaSeeder.h
+    uint16_t keyRestores = 0;           // since boot, both sides
+    uint16_t rxResumes = 0;             // since boot: a receive session resumed with blocks already in flash
     void noteHops(const meshtastic_MeshPacket &mp);
     int hopsTo(NodeNum peer) const;
     static uint32_t frameAirMs(size_t len);
@@ -178,7 +148,8 @@ class LoraOtaModule : public SinglePortModule, private concurrency::OSThread, pr
     uint16_t manifestFill = 0;
 
     std::unique_ptr<Verify> verify;
-    Relay relay;
+    StagingSource stagingSource{staging};
+    lora_ota::Seeder relay{*this};
 };
 
 extern LoraOtaModule *loraOtaModule;

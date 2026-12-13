@@ -13,9 +13,17 @@
 #include "modules/NodeInfoModule.h"
 #endif
 
-#if defined(MESHTASTIC_LORA_OTA) && MESHTASTIC_LORA_OTA && defined(NRF52840_XXAA)
+#include "modules/LoraOta/OtaProtocol.h"
+#if defined(LORA_OTA_NODE)
 #include "modules/LoraOta/LoraOtaModule.h"
 #define NODELISTCMD_LORA_OTA 1
+using OtaCmdModule = LoraOtaModule;
+#define OTA_CMD_MODULE loraOtaModule
+#elif defined(LORA_OTA_HUB)
+#include "modules/LoraOta/LoraOtaHubModule.h"
+#define NODELISTCMD_LORA_OTA 1
+using OtaCmdModule = LoraOtaHubModule;
+#define OTA_CMD_MODULE loraOtaHubModule
 #endif
 
 #ifdef ARCH_NRF52
@@ -477,20 +485,8 @@ void NodeListCmdModule::handleVersion(const meshtastic_MeshPacket &mp)
     n += snprintf(msg + n, sizeof(msg) - n, ", reset %s", cause);
 #endif
 #ifdef NODELISTCMD_LORA_OTA
-    // The image this node holds for LoRaOTA: state, version, blocks stored, and whether it can seed it onward.
-    if (loraOtaModule && n < sizeof(msg)) {
-        const lora_ota::OtaStaging &st = loraOtaModule->stagingView();
-        if (!st.hasManifest()) {
-            snprintf(msg + n, sizeof(msg) - n, "\nOTA none");
-        } else {
-            static const char *const names[] = {"none", "rx", "verify", "ready", "failed", "installed"};
-            const auto s = static_cast<uint32_t>(st.state());
-            const ota_common::Manifest &m = st.manifest();
-            snprintf(msg + n, sizeof(msg) - n, "\nOTA %s %.*s %lu/%lu%s", s < 6 ? names[s] : "?",
-                     (int)strnlen(m.base_version, sizeof(m.base_version)), m.base_version, (unsigned long)st.persistedCount(),
-                     (unsigned long)m.block_count, st.seedable() ? " seed" : "");
-        }
-    }
+    if (OTA_CMD_MODULE && n < sizeof(msg))
+        OTA_CMD_MODULE->verLine(msg + n, sizeof(msg) - n);
 #endif
     sendText(mp.from, mp.public_key.bytes, msg);
 }
@@ -503,20 +499,18 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
     sendText(mp.from, mp.public_key.bytes, "LoRaOTA not supported on this build");
 #else
     char msg[MAX_REPLY_LEN];
-    if (!loraOtaModule) {
+    if (!OTA_CMD_MODULE) {
         sendText(mp.from, mp.public_key.bytes, "LoRaOTA not running");
         return;
     }
-    loraOtaModule->setTextNotify(&NodeListCmdModule::otaNotify);
-    using R = LoraOtaModule::TextResult;
+    OTA_CMD_MODULE->setTextNotify(&NodeListCmdModule::otaNotify);
+    using R = OtaCmdModule::TextResult;
 
     if (!strcmp(cmd, "ota")) {
         if (matchCommand(arg, "help"))
-            sendText(mp.from, mp.public_key.bytes,
-                     "!ota: image, seed and duty status\n!seed ID: send our image to a direct neighbour (2% airtime)\n"
-                     "!seed stop\n!install: install a ready image and reboot");
+            sendText(mp.from, mp.public_key.bytes, OtaCmdModule::helpText());
         else {
-            loraOtaModule->textStatus(msg, sizeof(msg));
+            OTA_CMD_MODULE->textStatus(msg, sizeof(msg));
             sendText(mp.from, mp.public_key.bytes, msg);
         }
         return;
@@ -525,7 +519,7 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
     if (!strcmp(cmd, "seed")) {
         if (matchCommand(arg, "stop")) {
             sendText(mp.from, mp.public_key.bytes,
-                     loraOtaModule->textSeedStop() == R::Ok ? "OK seed stopped" : "NO seed running");
+                     OTA_CMD_MODULE->textSeedStop() == R::Ok ? "OK seed stopped" : "NO seed running");
             return;
         }
         NodeNum num;
@@ -540,7 +534,7 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
             sendText(mp.from, mp.public_key.bytes, msg);
             return;
         }
-        switch (loraOtaModule->textSeed(num, mp.from, mp.public_key.bytes)) {
+        switch (OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes)) {
         case R::Ok:
             snprintf(msg, sizeof(msg), "OK seeding !%08x at 2%% airtime; result follows. !ota shows progress", num);
             break;
@@ -559,7 +553,7 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
     }
 
     // install
-    switch (loraOtaModule->textInstall()) {
+    switch (OTA_CMD_MODULE->textInstall()) {
     case R::Ok:
         sendText(mp.from, mp.public_key.bytes, "OK installing, rebooting in a few seconds");
         break;
@@ -568,6 +562,9 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
         break;
     case R::NotReady:
         sendText(mp.from, mp.public_key.bytes, "NOT READY (image incomplete or unverified, see !ota)");
+        break;
+    case R::Unsupported:
+        sendText(mp.from, mp.public_key.bytes, "NOT HERE: a LoRaOTA hub only stores packages for other boards");
         break;
     default:
         sendText(mp.from, mp.public_key.bytes, "BUSY (transfer or seed running, see !ota)");

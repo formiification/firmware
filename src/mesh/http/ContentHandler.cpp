@@ -47,6 +47,7 @@
 using namespace httpsserver;
 
 #include "mesh/http/ContentHandler.h"
+#include "modules/LoraOta/LoraOtaHubHttp.h"
 
 #define DEST_FS_USES_LITTLEFS
 
@@ -89,6 +90,9 @@ void registerHandlers(HTTPServer *insecureServer, HTTPSServer *secureServer)
     ResourceNode *nodeRoot = new ResourceNode("/*", "GET", &handleStatic);
 
     // Secure nodes
+#if defined(LORA_OTA_HUB)
+    loraOtaHubRegisterHttp(insecureServer, secureServer); // fork: LoRa OTA hub package upload, before the catch-all
+#endif
     secureServer->registerNode(nodeAPIv1ToRadioOptions);
     secureServer->registerNode(nodeAPIv1ToRadio);
     secureServer->registerNode(nodeAPIv1FromRadioOptions);

@@ -63,8 +63,11 @@
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
 #include "modules/TraceRouteModule.h"
 #endif
-#if defined(MESHTASTIC_LORA_OTA) && MESHTASTIC_LORA_OTA && defined(NRF52840_XXAA)
+#include "modules/LoraOta/OtaProtocol.h"
+#if defined(LORA_OTA_NODE)
 #include "modules/LoraOta/LoraOtaModule.h"
+#elif defined(LORA_OTA_HUB)
+#include "modules/LoraOta/LoraOtaHubModule.h"
 #endif
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
 #include "modules/GeofenceModule.h"
@@ -216,8 +219,10 @@ void setupModules()
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
     traceRouteModule = new TraceRouteModule();
 #endif
-#if defined(MESHTASTIC_LORA_OTA) && MESHTASTIC_LORA_OTA && defined(NRF52840_XXAA)
+#if defined(LORA_OTA_NODE)
     loraOtaModule = new LoraOtaModule();
+#elif defined(LORA_OTA_HUB)
+    loraOtaHubModule = new LoraOtaHubModule();
 #endif
 #if !MESHTASTIC_EXCLUDE_NEIGHBORINFO
     if (moduleConfig.has_neighbor_info && moduleConfig.neighbor_info.enabled) {
