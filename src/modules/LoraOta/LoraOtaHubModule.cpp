@@ -336,6 +336,8 @@ void LoraOtaHubModule::probeAnswered(const uint8_t *p, size_t n)
         return;
     }
     relayKey.reset(probe.target);
+    if (same) // the target is part-way through this very image: it resumes from flash and acks only what it lacks
+        relay.baseHave = (uint16_t)(p[4] | p[5] << 8);
     LOG_INFO("LoRa OTA hub: seeding %.*s %.*s to 0x%08x", 32, pick->manifest.env, 48, pick->manifest.base_version, probe.target);
     relayReport(true);
     setIntervalFromNow(0);
@@ -344,10 +346,10 @@ void LoraOtaHubModule::probeAnswered(const uint8_t *p, size_t n)
 void LoraOtaHubModule::seedFinished(RelayState s)
 {
     relayReport(true);
-    snprintf(lastNote, sizeof(lastNote), "!%08x: %s %u/%u", relay.target, relayStateName(s), relay.ackedCount, relay.total());
+    snprintf(lastNote, sizeof(lastNote), "!%08x: %s %u/%u", relay.target, relayStateName(s), relay.progress(), relay.total());
     if (relayCtl.textTo && textNotify) {
         char msg[120];
-        snprintf(msg, sizeof(msg), "OTA seed !%08x %s %u/%u %.*s", relay.target, relayStateName(s), relay.ackedCount,
+        snprintf(msg, sizeof(msg), "OTA seed !%08x %s %u/%u %.*s", relay.target, relayStateName(s), relay.progress(),
                  relay.total(), 24, source_.manifest().base_version);
         textNotify(relayCtl.textTo, relayCtl.textKey, msg);
         relayCtl.textTo = 0;
@@ -495,7 +497,7 @@ LoraOtaHubModule::SeedView LoraOtaHubModule::seedView() const
     v.probing = probe.active;
     v.target = probe.active ? probe.target : relay.target;
     v.state = relay.state;
-    v.acked = relay.ackedCount;
+    v.acked = relay.progress();
     v.total = relay.total();
     v.seq = relay.state != RelayState::Idle ? source_.package().seq : probe.seq;
     v.note = lastNote;
@@ -519,7 +521,7 @@ void LoraOtaHubModule::textStatus(char *out, size_t len) const
     if (n < len && probe.active)
         n += snprintf(out + n, len - n, "\nseed !%08x asking its board", probe.target);
     else if (n < len && relay.state != RelayState::Idle)
-        n += snprintf(out + n, len - n, "\nseed !%08x %s %u/%u", relay.target, relayStateName(relay.state), relay.ackedCount,
+        n += snprintf(out + n, len - n, "\nseed !%08x %s %u/%u", relay.target, relayStateName(relay.state), relay.progress(),
                       (unsigned)relay.total());
     else if (n < len && lastNote[0])
         n += snprintf(out + n, len - n, "\nlast %s", lastNote);

@@ -103,6 +103,7 @@ bool Seeder::begin(NodeNum t, uint8_t ch, uint8_t duty, SeedSource *src)
     session = (uint8_t)random(1, 256);
     acked_.assign(m.block_count, false);
     ackedCount = 0;
+    baseHave = 0;
     targetPhase = 0xFF;
     targetReject = 0;
     state = RelayState::Starting;

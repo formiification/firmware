@@ -63,6 +63,12 @@ class Seeder
     void tick();
     void finish(RelayState s); // also tells the host
     uint16_t total() const { return src_ ? src_->manifest().block_count : 0; }
+    // Blocks the target holds: what it already had when we started (set by the caller) plus what it acked since.
+    uint16_t progress() const
+    {
+        uint32_t p = (uint32_t)baseHave + ackedCount;
+        return p > total() ? total() : (uint16_t)p;
+    }
     const SeedSource *source() const { return src_; }
 
     NodeNum target = 0;
@@ -70,6 +76,7 @@ class Seeder
     uint8_t session = 0;
     RelayState state = RelayState::Idle;
     uint16_t ackedCount = 0;
+    uint16_t baseHave = 0; // blocks of this image the target already held (resumed transfer), 0 if unknown
     uint8_t targetPhase = 0xFF;
     uint8_t targetReject = 0;
     uint8_t dutyPermille = 0;     // asked of the target in Start
