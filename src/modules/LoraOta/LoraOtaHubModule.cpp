@@ -250,14 +250,14 @@ void LoraOtaHubModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8
     relayCtl.commanderChannel = mp.channel;
 }
 
-RelayState LoraOtaHubModule::startProbe(NodeNum target, uint8_t channel, uint8_t duty)
+RelayState LoraOtaHubModule::startProbe(NodeNum target, uint8_t channel, uint8_t duty, uint32_t seq)
 {
     if (busy())
         return RelayState::Busy;
-    if (store_.packages().empty() || target == 0 || target == nodeDB->getNodeNum())
+    if (store_.packages().empty() || target == 0 || target == nodeDB->getNodeNum() || (seq && !store_.find(seq)))
         return RelayState::NoImage;
     relayCtl = RelayCtl{};
-    probe = Pending{true, target, channel, duty, 0, 0};
+    probe = Pending{true, target, channel, duty, 0, 0, seq};
     lastNote[0] = 0;
     requestKey(target, channel);
     setIntervalFromNow(0);
@@ -293,17 +293,30 @@ void LoraOtaHubModule::probeAnswered(const uint8_t *p, size_t n)
     const uint32_t imageEnd = getLe32(p + 8), metaAddr = getLe32(p + 12);
     const uint32_t appStart = n >= 116 && getLe32(p + 112) ? getLe32(p + 112) : DEFAULT_APP_START;
     const StoredPackage *pick = nullptr;
-    for (const auto &pkg : store_.packages()) { // newest first
-        if (strncmp(pkg.manifest.env, env, 32) == 0) {
-            pick = &pkg;
-            break;
-        }
-    }
     char why[72];
-    if (!pick) {
-        snprintf(why, sizeof(why), "no package for %s", env);
-        probeFailed(RelayState::NoImage, why);
-        return;
+    if (probe.seq) { // chosen by the admin: may be older than the newest (a deliberate rollback)
+        pick = store_.find(probe.seq);
+        if (!pick) {
+            probeFailed(RelayState::NoImage, "the chosen package is gone");
+            return;
+        }
+        if (strncmp(pick->manifest.env, env, 32) != 0) {
+            snprintf(why, sizeof(why), "package is for %.*s, target runs %s", 24, pick->manifest.env, env);
+            probeFailed(RelayState::NoImage, why);
+            return;
+        }
+    } else {
+        for (const auto &pkg : store_.packages()) { // newest first
+            if (strncmp(pkg.manifest.env, env, 32) == 0) {
+                pick = &pkg;
+                break;
+            }
+        }
+        if (!pick) {
+            snprintf(why, sizeof(why), "no package for %s", env);
+            probeFailed(RelayState::NoImage, why);
+            return;
+        }
     }
     const bool same = memcmp(pick->manifest.output_sha256, heldSha8, 8) == 0;
     if (same && (stagingState == STAGING_READY || stagingState == STAGING_INSTALLED)) {
@@ -400,14 +413,43 @@ int32_t LoraOtaHubModule::runOnce()
 
 const char *LoraOtaHubModule::helpText()
 {
-    return "!ota: hub packages and seed status\n!seed ID: send the newest package for ID's board (2% airtime)\n!seed stop";
+    return "!ota: packages (#n) and seed status\n!seed ID: newest package for ID's board\n!seed #n ID (or sha8 ID): that "
+           "package\n!seed stop. All at 2% airtime";
 }
 
-LoraOtaHubModule::TextResult LoraOtaHubModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key)
+const lora_ota::StoredPackage *LoraOtaHubModule::resolve(const char *sel) const
+{
+    if (*sel == '#')
+        sel++;
+    char *end = nullptr;
+    unsigned long n = strtoul(sel, &end, 10);
+    if (end && *end == 0 && strlen(sel) <= 6 && n)
+        return store_.find(n);
+    const StoredPackage *hit = nullptr; // a sha8 prefix (4+ hex digits), unique among the stored packages
+    if (strlen(sel) < 4 || strlen(sel) > 8)
+        return nullptr;
+    for (const auto &p : store_.packages()) {
+        if (strncasecmp(p.sha8().c_str(), sel, strlen(sel)) == 0) {
+            if (hit)
+                return nullptr;
+            hit = &p;
+        }
+    }
+    return hit;
+}
+
+LoraOtaHubModule::TextResult LoraOtaHubModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key, const char *pkg)
 {
     if (busy())
         return (relay.active() ? relay.target : probe.target) == target ? TextResult::SameTarget : TextResult::Busy;
-    switch (startProbe(target, 0, TEXT_SEED_DUTY_PERMILLE)) {
+    uint32_t seq = 0;
+    if (pkg) {
+        const StoredPackage *p = resolve(pkg);
+        if (!p)
+            return TextResult::NoPackage;
+        seq = p->seq;
+    }
+    switch (startProbe(target, 0, TEXT_SEED_DUTY_PERMILLE, seq)) {
     case RelayState::Starting:
         relayCtl.textTo = requester;
         memcpy(relayCtl.textKey, key, sizeof(relayCtl.textKey));
@@ -430,6 +472,36 @@ LoraOtaHubModule::TextResult LoraOtaHubModule::textSeedStop()
     return TextResult::Ok;
 }
 
+RelayState LoraOtaHubModule::webSeed(NodeNum target, uint32_t seq)
+{
+    return startProbe(target, 0, TEXT_SEED_DUTY_PERMILLE, seq);
+}
+
+bool LoraOtaHubModule::webStop()
+{
+    return textSeedStop() == TextResult::Ok;
+}
+
+bool LoraOtaHubModule::removePackage(uint32_t seq)
+{
+    if (!seq || busySeq() == seq || (probe.active && probe.seq == seq))
+        return false;
+    return store_.remove(seq);
+}
+
+LoraOtaHubModule::SeedView LoraOtaHubModule::seedView() const
+{
+    SeedView v;
+    v.probing = probe.active;
+    v.target = probe.active ? probe.target : relay.target;
+    v.state = relay.state;
+    v.acked = relay.ackedCount;
+    v.total = relay.total();
+    v.seq = relay.state != RelayState::Idle ? source_.package().seq : probe.seq;
+    v.note = lastNote;
+    return v;
+}
+
 void LoraOtaHubModule::verLine(char *out, size_t len) const
 {
     snprintf(out, len, "\nOTA hub %u packages", (unsigned)store_.packages().size());
@@ -440,7 +512,8 @@ void LoraOtaHubModule::textStatus(char *out, size_t len) const
     const auto &pk = store_.packages();
     size_t n = snprintf(out, len, "OTA hub %u pkgs, %u KB free", (unsigned)pk.size(), (unsigned)(store_.freeBytes() / 1024));
     for (size_t i = 0; i < pk.size() && i < 3 && n < len; i++)
-        n += snprintf(out + n, len - n, "\n%.*s %.*s", 32, pk[i].manifest.env, 24, pk[i].manifest.base_version);
+        n += snprintf(out + n, len - n, "\n#%u %.*s %.*s", (unsigned)pk[i].seq, 32, pk[i].manifest.env, 24,
+                      pk[i].manifest.base_version);
     if (n < len && pk.size() > 3)
         n += snprintf(out + n, len - n, "\n+%u older", (unsigned)(pk.size() - 3));
     if (n < len && probe.active)

@@ -9,6 +9,7 @@
 #include "gps/RTC.h"
 #include "main.h"
 #include "mesh/AdminKeys.h"
+#include <algorithm>
 #if !MESHTASTIC_EXCLUDE_NODEINFO
 #include "modules/NodeInfoModule.h"
 #endif
@@ -522,6 +523,17 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
                      OTA_CMD_MODULE->textSeedStop() == R::Ok ? "OK seed stopped" : "NO seed running");
             return;
         }
+        char pkg[12] = {0}; // hub: "!seed <#n|sha8> ID" picks a stored package
+#if defined(LORA_OTA_HUB)
+        const char *sp = strchr(arg, ' ');
+        if (sp) {
+            size_t l = std::min<size_t>(sp - arg, sizeof(pkg) - 1);
+            memcpy(pkg, arg, l);
+            arg = sp;
+            while (*arg && isspace((unsigned char)*arg))
+                arg++;
+        }
+#endif
         NodeNum num;
         if (!parseNodeId(arg, num) || num == nodeDB->getNodeNum() || num == NODENUM_BROADCAST) {
             snprintf(msg, sizeof(msg), "BAD ID %s", arg);
@@ -534,7 +546,12 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
             sendText(mp.from, mp.public_key.bytes, msg);
             return;
         }
-        switch (OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes)) {
+#if defined(LORA_OTA_HUB)
+        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, pkg[0] ? pkg : nullptr);
+#else
+        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes);
+#endif
+        switch (res) {
         case R::Ok:
             snprintf(msg, sizeof(msg), "OK seeding !%08x at 2%% airtime; result follows. !ota shows progress", num);
             break;
@@ -544,6 +561,11 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
         case R::NoImage:
             snprintf(msg, sizeof(msg), "NO IMAGE to seed (needs a ready or installed one, see !ota)");
             break;
+#if defined(LORA_OTA_HUB)
+        case R::NoPackage:
+            snprintf(msg, sizeof(msg), "NO PACKAGE %s (see !ota for #n, or a unique sha8 prefix)", pkg);
+            break;
+#endif
         default:
             snprintf(msg, sizeof(msg), "BUSY (another transfer or seed running, see !ota)");
             break;

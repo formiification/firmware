@@ -21,18 +21,31 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
     LoraOtaHubModule();
 
     // Text-command entry points (NodeListCmd !ota/!seed/!install), same contract as LoraOtaModule.
-    enum class TextResult : uint8_t { Ok, Busy, NoImage, NotReady, Installed, SameTarget, Idle, Unsupported };
+    enum class TextResult : uint8_t { Ok, Busy, NoImage, NotReady, Installed, SameTarget, Idle, Unsupported, NoPackage };
     using TextNotify = void (*)(NodeNum to, const uint8_t *key, const char *text);
     void setTextNotify(TextNotify fn) { textNotify = fn; }
-    TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key);
+    // pkg: a package number from !ota ("3" or "#3") or a sha8 prefix; nullptr = newest for the target's board.
+    TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key, const char *pkg = nullptr);
     TextResult textSeedStop();
     TextResult textInstall() { return TextResult::Unsupported; }
     void textStatus(char *out, size_t len) const;
     void verLine(char *out, size_t len) const; // the !ver line
     static const char *helpText();
 
-    // HTTP upload (LoraOtaHubHttp.cpp)
+    // Web page / HTTP API (LoraOtaHubHttp.cpp)
     lora_ota::OtaPackageStore &store() { return store_; }
+    RelayState webSeed(NodeNum target, uint32_t seq); // seq 0 = newest for the target's board; 2 % airtime
+    bool webStop();
+    bool removePackage(uint32_t seq); // false if unknown or in use by a seed
+    struct SeedView {
+        bool probing = false;
+        NodeNum target = 0;
+        RelayState state = RelayState::Idle;
+        uint16_t acked = 0, total = 0;
+        uint32_t seq = 0;
+        const char *note = "";
+    };
+    SeedView seedView() const;
     uint32_t busySeq() const; // package a seed is using (kept when making room)
     void loadAdminKeys();
     const ota_common::AdminKeyVerifier &verifier() const { return verifier_; }
@@ -50,6 +63,7 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
         uint8_t duty = 0;
         uint8_t queries = 0;
         uint32_t lastQueryMs = 0;
+        uint32_t seq = 0; // a package chosen by the admin, 0 = newest for the target's board
     } probe;
     struct RelayCtl {
         NodeNum commander = 0;
@@ -68,7 +82,8 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
                         uint16_t total, uint8_t reject, uint8_t session);
     bool isAdminCommand(const meshtastic_MeshPacket &mp) const;
     void requestKey(NodeNum peer, uint8_t channel);
-    RelayState startProbe(NodeNum target, uint8_t channel, uint8_t duty);
+    RelayState startProbe(NodeNum target, uint8_t channel, uint8_t duty, uint32_t seq = 0);
+    const lora_ota::StoredPackage *resolve(const char *sel) const;
     void probeAnswered(const uint8_t *status, size_t n);
     void probeFailed(RelayState s, const char *why);
     void relayReport(bool force);
