@@ -168,6 +168,9 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
         if (hamMs < timeoutMs)
             timeoutMs = hamMs;
     }
+    // fork: a request addressed to us (unicast) is answered after a quarter of that window; broadcasts keep all of it
+    if (isReplyingToExternalRequest && !isBroadcast(currentRequest->to))
+        timeoutMs /= 4;
     uint32_t lastNodeInfo = transmitHistory ? transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_NODEINFO_APP) : 0;
     if (!shorterTimeout && lastNodeInfo && Throttle::isWithinTimespanMs(lastNodeInfo, timeoutMs)) {
         LOG_DEBUG("Skip send NodeInfo since we sent it <%us ago", timeoutMs / 1000);

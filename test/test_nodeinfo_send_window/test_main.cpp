@@ -460,6 +460,38 @@ static void test_aRequestRefusedByTheFloor_isAnsweredOnceTheFloorPasses(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, mockRouter->sentPackets.size(), "an answered requester is suppressed for 12 hours");
 }
 
+// Fork: allocReply() divides the scaled send window by 4 when the request it answers was addressed to
+// this node (unicast), so a direct NodeInfo query - which LoRa OTA and the PKI key exchange depend on -
+// waits at most 7.5 minutes behind a routine broadcast instead of 30 (longer on big meshes). Requests
+// sent to broadcast, the routine broadcast itself and ad-hoc greetings keep the full window: those are
+// the floods the window exists to limit.
+// Regressions guarded: dropping the division (the 7:31 unicast answer is refused); applying it to
+// broadcast requests too (the 7:31 broadcast answer goes out); dividing before the request check so
+// routine sends shrink as well (covered by test_sendWindow_floorIsThirtyMinutes).
+static void test_sendWindow_unicastRequestWaitsAQuarterOfTheWindow(void)
+{
+    constexpr uint32_t kQuarterMs = kThirtyMinMs / 4;
+
+    transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
+    Time::advanceTestMillis(kQuarterMs - 1000);
+    MeshModule::callModules(makeNodeInfoRequest(0x2b3f99c7, 0x2001));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "7:29 is still inside the unicast window");
+
+    Time::advanceTestMillis(2000);
+    MeshModule::callModules(makeNodeInfoRequest(0x2b3f99c8, 0x2002));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, mockRouter->sentPackets.size(), "7:31 is past a quarter of the window");
+    TEST_ASSERT_EQUAL_HEX32(0x2b3f99c8, mockRouter->sentPackets[0].to);
+
+    // A request sent to broadcast keeps the whole window.
+    mockRouter->sentPackets.clear();
+    transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
+    Time::advanceTestMillis(kQuarterMs + 1000);
+    meshtastic_MeshPacket bcast = makeNodeInfoRequest(0x2b3f99c9, 0x2003);
+    bcast.to = NODENUM_BROADCAST;
+    MeshModule::callModules(bcast);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(), "a broadcast request at 7:31 is still refused");
+}
+
 NI_TEST_ENTRY void setup()
 {
     initializeTestEnvironment();
@@ -479,6 +511,7 @@ NI_TEST_ENTRY void setup()
     RUN_TEST(test_coerceUserId_rewritesOnlyAMismatchedId);
     RUN_TEST(test_newNodeNumber_announcesAtOnce_despiteASendUnderTheOldNumber);
     RUN_TEST(test_aRequestRefusedByTheFloor_isAnsweredOnceTheFloorPasses);
+    RUN_TEST(test_sendWindow_unicastRequestWaitsAQuarterOfTheWindow);
     exit(UNITY_END());
 }
 NI_TEST_ENTRY void loop() {}
