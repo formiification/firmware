@@ -55,6 +55,24 @@ static void assertAllFit(FakeDisplay &d, const std::vector<std::string> &lines, 
 void setUp(void) {}
 void tearDown(void) {}
 
+// Width of one glyph straight from the font's jump table (4 bytes per code from firstChar, width last).
+static int fontGlyphWidth(const uint8_t *font, uint8_t code)
+{
+    return font[4 + (code - font[2]) * 4 + 3];
+}
+
+// OLEDDisplay::getStringWidth() is what every wrap and layout decision measures with. It used to index the
+// font jump table with (c - firstChar) on a plain char: where char is signed (x86, these native tests, Linux
+// builds) a code above 0x7F, e.g. 'é' as 0xE9 after the UTF-8 lookup, read a width from before the table, and
+// a '\n' added the width at index '\n' - firstChar on every target. Locale OLED fonts (OLED_PL, OLED_CS ...)
+// send such codes through this path. If this fails, the library is measuring outside the font again.
+void test_getStringWidth_highByteAndNewline_measureRealGlyphs(void)
+{
+    FakeDisplay d;
+    TEST_ASSERT_EQUAL_INT(fontGlyphWidth(ArialMT_Plain_10, 0xE9), d.getStringWidth("\xC3\xA9", 2, true));
+    TEST_ASSERT_EQUAL_INT(d.getStringWidth("a", 1, true), d.getStringWidth("a\n", 2, true));
+}
+
 void test_generateLines_longWord_splitsWithinWidth(void)
 {
     FakeDisplay d;
@@ -189,6 +207,7 @@ void setup()
     RUN_TEST(test_generateLines_newlines_preserved);
     RUN_TEST(test_generateLines_curlyApostrophe_becomesPlain);
     RUN_TEST(test_generateLines_truncatedLead_noOverread);
+    RUN_TEST(test_getStringWidth_highByteAndNewline_measureRealGlyphs);
     exit(UNITY_END());
 }
 
