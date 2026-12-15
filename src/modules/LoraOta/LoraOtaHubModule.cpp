@@ -26,6 +26,16 @@ constexpr uint8_t PROBE_TRIES = 4;
 constexpr uint8_t STAGING_READY = 3, STAGING_INSTALLED = 5; // target Status byte 2
 constexpr uint32_t DEFAULT_APP_START = 0x26000;
 
+// Board part of an env name (before the first '-'): "rak4631-tiny-router-sht-gps" -> "rak4631". A node accepts any
+// variant of its own board (OtaStaging::check), so an admin may switch e.g. sht-gps -> plain by picking the package.
+bool sameBoard(const char *a, const char *b)
+{
+    size_t la = strcspn(a, "-"), lb = strcspn(b, "-");
+    la = la > 32 ? 32 : la;
+    lb = lb > 32 ? 32 : lb;
+    return la == lb && strncmp(a, b, la) == 0;
+}
+
 uint32_t up4k(uint32_t v)
 {
     return (v + 4095) & ~4095u;
@@ -300,7 +310,7 @@ void LoraOtaHubModule::probeAnswered(const uint8_t *p, size_t n)
             probeFailed(RelayState::NoImage, "the chosen package is gone");
             return;
         }
-        if (strncmp(pick->manifest.env, env, 32) != 0) {
+        if (!sameBoard(pick->manifest.env, env)) { // another variant of the same board is fine: the node checks the same
             snprintf(why, sizeof(why), "package is for %.*s, target runs %s", 24, pick->manifest.env, env);
             probeFailed(RelayState::NoImage, why);
             return;
