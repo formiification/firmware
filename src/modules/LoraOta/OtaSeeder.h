@@ -31,7 +31,7 @@ class SeederHost
     virtual ~SeederHost() = default;
     virtual void seedSend(NodeNum to, uint8_t channel, const uint8_t *data, size_t len) = 0; // 0-hop DM
     virtual void seedNeedKey(NodeNum to, uint8_t channel) = 0;      // NodeInfo exchange if we lack its key
-    virtual bool seedPushNodeInfo(NodeNum to, uint8_t channel) = 0; // our NodeInfo, even if we know its key
+    virtual bool seedPushNodeInfo(NodeNum to, uint8_t channel) = 0; // our NodeInfo (no reply wanted), even if we know its key
     virtual void seedProgress(bool force) = 0;                      // acked count or state changed
     virtual void seedFinished(RelayState s) = 0;
 };

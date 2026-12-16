@@ -100,7 +100,9 @@ void LoraOtaHubModule::seedSend(NodeNum to, uint8_t channel, const uint8_t *data
 bool LoraOtaHubModule::seedPushNodeInfo(NodeNum to, uint8_t channel)
 {
 #if !MESHTASTIC_EXCLUDE_PKI
-    return nodeInfoModule && nodeInfoModule->sendOurNodeInfo(to, true, channel, true);
+    // No reply wanted: the target needs OUR key; we keep its key (KeyGuard), and its reply would mostly be held back
+    // by its NodeInfo windows anyway, so asking only costs airtime.
+    return nodeInfoModule && nodeInfoModule->sendOurNodeInfo(to, false, channel, true);
 #else
     (void)to;
     (void)channel;
