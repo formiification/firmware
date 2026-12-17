@@ -14,6 +14,7 @@ def readProps(prefsLoc):
         short="{}.{}.{}".format(version["major"], version["minor"], version["build"]),
         long="unset",
         deb="unset",
+        commit="",
     )
 
     # Try to find current build SHA if if the workspace is clean.  This could fail if git is not installed
@@ -27,7 +28,18 @@ def readProps(prefsLoc):
         isDirty = (
             subprocess.check_output(["git", "diff", "HEAD"]).decode("utf-8").strip()
         )
-        suffix = sha
+        # fork: the fourth part is the commit time (UTC, YYMMDDHHMM), not the hash: it sorts by date and still names
+        # one commit (the same code always builds the same version). The hash goes to APP_COMMIT.
+        # firmware_version fields are char[18], so "2.8.4.2612171045" (16) fits and the hash cannot ride along.
+        suffix = (
+            subprocess.check_output(
+                ["git", "log", "-1", "--format=%cd", "--date=format-local:%y%m%d%H%M"],
+                env=dict(os.environ, TZ="UTC"),
+            )
+            .decode("utf-8")
+            .strip()
+        )
+        verObj["commit"] = sha
         # if isDirty:
         #     # short for 'dirty', we want to keep our verstrings source for protobuf reasons
         #     suffix = sha + "-d"

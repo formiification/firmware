@@ -468,7 +468,7 @@ void NodeListCmdModule::handleVersion(const meshtastic_MeshPacket &mp)
                       (unsigned long)(sdv / 1000 % 1000), (unsigned long)(sdv % 1000));
     n += snprintf(msg + n, sizeof(msg) - n, "\n");
 #endif
-    n += snprintf(msg + n, sizeof(msg) - n, "FW %s %s\n", optstr(APP_VERSION), optstr(APP_ENV));
+    n += snprintf(msg + n, sizeof(msg) - n, "FW %s @%s %s\n", optstr(APP_VERSION), optstr(APP_COMMIT), optstr(APP_ENV));
     uint32_t up = Time::getUptimeSecs();
     n += snprintf(msg + n, sizeof(msg) - n, "up %lud %02luh%02lum", (unsigned long)(up / 86400), (unsigned long)(up / 3600 % 24),
                   (unsigned long)(up / 60 % 60));

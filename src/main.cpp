@@ -367,6 +367,7 @@ void waitUntilPowerLevelSafe()
 void printInfo()
 {
     LOG_INFO("S:B:%d,%s,%s,%s", HW_VENDOR, optstr(APP_VERSION), optstr(APP_ENV), optstr(APP_REPO));
+    LOG_INFO("Built from commit %s", optstr(APP_COMMIT)); // fork: APP_VERSION ends with the commit time, not the hash
 }
 #ifndef PIO_UNIT_TESTING
 void setup()

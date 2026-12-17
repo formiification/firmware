@@ -74,6 +74,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // -----------------------------------------------------------------------------
 
 // If app version is not specified we assume we are not being invoked by the build script
+#ifndef APP_COMMIT // fork: short git hash of the build (APP_VERSION ends with the commit time instead)
+#define APP_COMMIT unknown
+#endif
 #ifndef APP_VERSION
 #error APP_VERSION must be set by the build environment
 #endif
