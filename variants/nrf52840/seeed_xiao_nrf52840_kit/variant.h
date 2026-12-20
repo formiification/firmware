@@ -189,7 +189,9 @@ static const uint8_t SCK = PIN_SPI_SCK;
 #define GPS_RX_PIN (31)
 #endif
 
+#ifndef HAS_GPS // fork: a build may set HAS_GPS=0 (tiny-router: no receiver driver, fixed position kept)
 #define HAS_GPS 1
+#endif
 #define GPS_BAUDRATE 9600
 #define GPS_THREAD_INTERVAL 50
 #define PIN_SERIAL1_TX GPS_TX_PIN
