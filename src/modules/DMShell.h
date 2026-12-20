@@ -78,6 +78,7 @@ struct DMShellSession {
 
 class DMShellModule : private concurrency::OSThread, public SinglePortModule
 {
+    friend class DMShellModuleTestShim; // test/test_dmshell_recovery drives openSession() and the ledger file
 
   public:
     DMShellModule();
@@ -109,6 +110,7 @@ class DMShellModule : private concurrency::OSThread, public SinglePortModule
     bool legacyRecovery = false;
     // Reply hop limit for the frame being handled, for sessionless replies to a peer other than session.peer.
     uint8_t rxReplyHopLimit = 1;
+    DMShellSessionLedger sessionLedger; // sessions already opened, persisted so a recorded OPEN stays refused
 
     uint32_t replayRequestIntervalMs() const;
     void notePeerReceiveCursor(const meshtastic_RemoteShell &frame);
@@ -122,6 +124,8 @@ class DMShellModule : private concurrency::OSThread, public SinglePortModule
     void drainBufferedFrames();
     bool parseFrame(const meshtastic_MeshPacket &mp, meshtastic_RemoteShell &outFrame);
     bool openSession(const meshtastic_MeshPacket &mp, const meshtastic_RemoteShell &frame);
+    void loadSessionLedger();
+    bool saveSessionLedger() const;
     DMShellRxDecision classifyIncomingFrame(const meshtastic_RemoteShell &frame);
     bool writeSessionInput(const meshtastic_RemoteShell &frame);
     /// Push whatever the PTY could not take last time. True once nothing is left queued.

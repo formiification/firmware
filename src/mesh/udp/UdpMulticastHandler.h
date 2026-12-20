@@ -1,9 +1,11 @@
 #pragma once
 #if HAS_UDP_MULTICAST
+#include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "main.h"
 #include "mesh/Router.h"
 #include "mesh/udp/UdpPeers.h"
+#include "mesh/udp/UdpRxQueue.h"
 
 #if HAS_ETHERNET && defined(ARCH_NRF52)
 #include "mesh/eth/ethClient.h"
@@ -25,10 +27,25 @@
 
 #define UDP_MULTICAST_DEFAUL_PORT 4403 // Default port for UDP multicast is same as TCP api server
 
-class UdpMulticastHandler final
+// The receive callback runs on the UDP task (libuv's thread on meshtasticd, async_udp on ESP32), but the router's
+// receive queue and the packet pool belong to the main loop. The callback only queues the datagram; runOnce() decodes it.
+#ifdef ARCH_NRF52
+static constexpr size_t UDP_RX_SLOTS = 4;
+#else
+static constexpr size_t UDP_RX_SLOTS = 8;
+#endif
+static constexpr int32_t UDP_RX_POLL_MS = 20;
+#if HAS_UDP_UNICAST_PEERS
+// fork: each queued datagram is followed by [unicast flag, source IPv4 x4] for the unicast peers path
+static constexpr size_t UDP_RX_META = 5;
+#else
+static constexpr size_t UDP_RX_META = 0;
+#endif
+
+class UdpMulticastHandler final : private concurrency::OSThread
 {
   public:
-    UdpMulticastHandler() : isRunning(false) { udpIpAddress = IPAddress(239, 0, 0, 69); }
+    UdpMulticastHandler() : concurrency::OSThread("UdpMulticast"), isRunning(false) { udpIpAddress = IPAddress(239, 0, 0, 69); }
 
     void start()
     {
@@ -66,6 +83,7 @@ class UdpMulticastHandler final
         isRunning = false;
     }
 
+    // On the UDP task: hand the datagram to the main loop.
     void onReceive(AsyncUDPPacket &packet)
     {
         if (!isRunning) {
@@ -79,9 +97,51 @@ class UdpMulticastHandler final
         // FIXME(PORTDUINO): arduino lacks IPAddress::toString()
         LOG_DEBUG("UDP broadcast from: %s, len=%u", packet.remoteIP().toString().c_str(), packetLength);
 #endif
+#if HAS_UDP_UNICAST_PEERS
+        if (packetLength > meshtastic_MeshPacket_size) {
+            LOG_WARN("UDP datagram too long (len=%u), dropping", packetLength);
+            return;
+        }
+        uint8_t buf[meshtastic_MeshPacket_size + UDP_RX_META];
+        memcpy(buf, packet.data(), packetLength);
+        IPAddress src = packet.remoteIP();
+        buf[packetLength] = packet.isMulticast() ? 0 : 1;
+        for (int i = 0; i < 4; i++)
+            buf[packetLength + 1 + i] = src[i];
+        if (!rxQueue.push(buf, packetLength + UDP_RX_META))
+#else
+        if (!rxQueue.push(packet.data(), packetLength))
+#endif
+            LOG_WARN("UDP receive queue full or datagram too long (len=%u), dropping", packetLength);
+    }
+
+    int32_t runOnce() override
+    {
+        static uint8_t datagram[meshtastic_MeshPacket_size + UDP_RX_META];
+#if HAS_UDP_UNICAST_PEERS
+        rxQueue.drain(datagram, [this](const uint8_t *data, size_t len) {
+            if (len < UDP_RX_META)
+                return;
+            len -= UDP_RX_META;
+            uint32_t srcAddr;
+            memcpy(&srcAddr, data + len + 1, 4);
+            handleDatagram(data, len, data[len] != 0, srcAddr);
+        });
+#else
+        rxQueue.drain(datagram, [this](const uint8_t *data, size_t len) { handleDatagram(data, len); });
+#endif
+        return UDP_RX_POLL_MS; // anything left over waits for the next poll
+    }
+
+    // On the main loop: decode and hand to the router.
+    void handleDatagram(const uint8_t *data, size_t packetLength, bool unicast = false, uint32_t srcAddr = 0)
+    {
+        if (!isRunning) {
+            return;
+        }
         meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
         LOG_DEBUG("Decoding MeshPacket from UDP len=%u", packetLength);
-        bool isPacketDecoded = pb_decode_from_bytes(packet.data(), packetLength, &meshtastic_MeshPacket_msg, &mp);
+        bool isPacketDecoded = pb_decode_from_bytes(data, packetLength, &meshtastic_MeshPacket_msg, &mp);
         if (isPacketDecoded && router && mp.which_payload_variant == meshtastic_MeshPacket_encrypted_tag) {
             // Drop packets with spoofed local origin - no legitimate LAN node should send from=0 or our own nodeNum
             if (isFromUs(&mp)) {
@@ -94,13 +154,9 @@ class UdpMulticastHandler final
                 return;
             }
 #if HAS_UDP_UNICAST_PEERS
-            if (!packet.isMulticast()) {
-                IPAddress src = packet.remoteIP();
-                uint8_t b[4] = {src[0], src[1], src[2], src[3]};
-                uint32_t srcAddr;
-                memcpy(&srcAddr, b, 4);
+            if (unicast) {
                 if (!udppeers::isPrivate(srcAddr)) {
-                    LOG_WARN("UDP unicast from non-RFC1918 %s, dropping", src.toString().c_str());
+                    LOG_WARN("UDP unicast from non-RFC1918 %s, dropping", IPAddress(srcAddr).toString().c_str());
                     return;
                 }
                 udppeers::noteSource(mp.from, mp.id, srcAddr);
@@ -195,5 +251,6 @@ class UdpMulticastHandler final
     IPAddress udpIpAddress;
     AsyncUDP udp;
     bool isRunning;
+    UdpRxQueue<UDP_RX_SLOTS, meshtastic_MeshPacket_size + UDP_RX_META> rxQueue;
 };
 #endif // HAS_UDP_MULTICAST
