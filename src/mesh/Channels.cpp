@@ -99,7 +99,8 @@ void Channels::initDefaultLoraConfig()
 {
     meshtastic_Config_LoRaConfig &loraConfig = config.lora;
 
-    loraConfig.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST; // Default to Long Range & Fast
+    // fork: SHORT_FAST, as installDefaultConfig() sets it; this runs after it on a fresh install or factory reset
+    loraConfig.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
     loraConfig.use_preset = true;
     loraConfig.channel_num = 0;
 

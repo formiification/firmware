@@ -149,6 +149,20 @@ static void test_stock_build_fills_the_whole_table()
     TEST_ASSERT_EQUAL_UINT(MAX_NUM_CHANNELS, channelFile.channels_count);
 }
 
+#ifndef USERPREFS_LORACONFIG_MODEM_PRESET
+// Fork default (0e744b6): a build without a preset userPref starts on SHORT_FAST. installDefaultConfig() sets it,
+// but on a fresh install or factory reset initDefaults() -> initDefaultLoraConfig() runs afterwards and wrote
+// LONG_FAST over it, so such builds woke up on LongFast. Fails if initDefaultLoraConfig() goes back to LONG_FAST.
+static void test_stock_build_defaults_to_shortFast()
+{
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    memset(&channelFile, 0, sizeof(channelFile));
+    channels.initDefaults();
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST, config.lora.modem_preset);
+    TEST_ASSERT_TRUE(config.lora.use_preset);
+}
+#endif
+
 #endif
 
 UPC_TEST_ENTRY void setup()
@@ -171,6 +185,9 @@ UPC_TEST_ENTRY void setup()
     printf("\n=== stock defaults (no channel userPrefs) ===\n");
     RUN_TEST(test_stock_build_writes_only_index_zero);
     RUN_TEST(test_stock_build_fills_the_whole_table);
+#ifndef USERPREFS_LORACONFIG_MODEM_PRESET
+    RUN_TEST(test_stock_build_defaults_to_shortFast);
+#endif
 #endif
 
     exit(UNITY_END());

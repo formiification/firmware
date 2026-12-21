@@ -336,6 +336,8 @@ void setUp(void)
     config.lora.hop_limit = 3;
     initRegion();
     channels.initDefaults();
+    // fork: initDefaults() installs the fork's SHORT_FAST default preset; these tests are written for LONG_FAST
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
     strncpy(channelFile.channels[0].settings.name, PRIMARY_CHANNEL_NAME, sizeof(channelFile.channels[0].settings.name) - 1);
     channels.onConfigChanged();
 

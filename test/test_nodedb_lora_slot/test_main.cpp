@@ -321,6 +321,8 @@ NDB_TEST_ENTRY void setup()
     db = new NodeDBTestShim();
     nodeDB = db;
     savedLora = config.lora;
+    // fork: the default preset is SHORT_FAST; home here is LongFast, so SHORT_FAST is a different slot to hop to
+    savedLora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
 
     UNITY_BEGIN();
     RUN_TEST(test_fingerprint_identicalConfigMatches);
