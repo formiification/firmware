@@ -83,8 +83,9 @@ void test_router_uses_router_minimums()
     uint32_t telemetry = Default::getConfiguredOrMinimumValue(60, min_default_telemetry_interval_secs);
     uint32_t position = Default::getConfiguredOrMinimumValue(60, min_default_broadcast_interval_secs);
 
-    TEST_ASSERT_EQUAL_UINT32(ONE_DAY / 2, telemetry);
-    TEST_ASSERT_EQUAL_UINT32(ONE_DAY / 2, position);
+    // fork: a router may go down to 1 h (upstream 12 h); 60 s must still be lifted to it
+    TEST_ASSERT_EQUAL_UINT32(60 * 60, telemetry);
+    TEST_ASSERT_EQUAL_UINT32(60 * 60, position);
 }
 
 void test_router_late_uses_router_minimums()
@@ -94,8 +95,9 @@ void test_router_late_uses_router_minimums()
     uint32_t telemetry = Default::getConfiguredOrMinimumValue(60, min_default_telemetry_interval_secs);
     uint32_t position = Default::getConfiguredOrMinimumValue(60, min_default_broadcast_interval_secs);
 
-    TEST_ASSERT_EQUAL_UINT32(ONE_DAY / 2, telemetry);
-    TEST_ASSERT_EQUAL_UINT32(ONE_DAY / 2, position);
+    // fork: a router may go down to 1 h (upstream 12 h); 60 s must still be lifted to it
+    TEST_ASSERT_EQUAL_UINT32(60 * 60, telemetry);
+    TEST_ASSERT_EQUAL_UINT32(60 * 60, position);
 }
 
 void test_client_uses_public_channel_minimums()
