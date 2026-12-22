@@ -36,6 +36,7 @@ constexpr uint32_t STATUS_JITTER_MAX_MS = 4000;
 constexpr uint32_t KEY_REQUEST_INTERVAL_MS = 60 * 1000;
 // Receiver side of the airtime share the seeder asks for in Start (OtaProtocol.h): default and clamp.
 constexpr uint16_t RX_DUTY_DEFAULT_PERMILLE = 35, RX_DUTY_MIN_PERMILLE = 5, RX_DUTY_MAX_PERMILLE = 45;
+constexpr int REPLY_EXTRA_HOPS = 2;
 constexpr uint32_t POLL_BACKOFF_MAX_MS = 60 * 1000;
 constexpr uint32_t INSTALL_REBOOT_DELAY_MS = 3000;      // lets the Installing status leave the radio
 constexpr uint32_t TEXT_INSTALL_REBOOT_DELAY_MS = 8000; // the !install reply is a queued PKI text: give it time
@@ -92,8 +93,10 @@ void LoraOtaModule::sendTo(NodeNum to, uint8_t channel, const uint8_t *data, siz
     p->to = to;
     p->channel = channel;
     int hops = zeroHop ? 0 : hopsTo(to);
+    if (hops > 0) // the way back is often longer than the way here: leave replies some room
+        hops = std::min(hops + REPLY_EXTRA_HOPS, HOP_MAX);
     if (hops >= 0)
-        p->hop_limit = hops; // bulk frames never flood; replies go no further than the asker is
+        p->hop_limit = hops; // bulk frames never flood; a direct neighbour is answered at 0 hops
     p->want_ack = false;
     p->decoded.payload.size = len;
     memcpy(p->decoded.payload.bytes, data, len);
