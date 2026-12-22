@@ -47,6 +47,17 @@ namespace lora_ota
 // receiver; capped under the firmware's polite limit (half the EU868 duty cycle) so a relay never stalls on it.
 constexpr uint8_t RELAY_DUTY_PERMILLE = 35;     // node-to-node seed ordered by the panel (SeedTo)
 constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 20; // node-to-node seed started by the !seed text command: always 2 %
+// "!seed ID fast": the sender pushes blocks without waiting for the target's paced Requests. It holds itself to 90 %
+// of the region's hourly duty cycle (9 % in EU868; the rest stays free for our replies), or to 40 % when
+// override_duty_cycle is set or the region has no limit.
+constexpr float FAST_DUTY_OF_LIMIT = 0.9f;
+constexpr float FAST_MAX_PERCENT = 40.0f;
+constexpr uint8_t SLOW_SEED_DUTY_PERMILLE = 5; // "!seed ID slow": the lowest pace a receiver accepts
+enum class SeedSpeed : uint8_t { Normal, Fast, Slow }; // of a !seed text command
+constexpr uint8_t seedDutyPermille(SeedSpeed s)
+{
+    return s == SeedSpeed::Slow ? SLOW_SEED_DUTY_PERMILLE : TEXT_SEED_DUTY_PERMILLE;
+}
 
 // Status frame body (after the frame header). Version 2; fields appended later keep the version: readers
 // check the length.

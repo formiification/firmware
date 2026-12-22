@@ -523,6 +523,28 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
                      OTA_CMD_MODULE->textSeedStop() == R::Ok ? "OK seed stopped" : "NO seed running");
             return;
         }
+        // Trailing "fast" or "slow" (not in !help): up to 9 % airtime, 40 % with override_duty_cycle; or 0.5 %
+        using lora_ota::SeedSpeed;
+        char seedArg[64];
+        strlcpy(seedArg, arg, sizeof(seedArg));
+        size_t end = strlen(seedArg);
+        const auto trimEnd = [&]() {
+            while (end && isspace((unsigned char)seedArg[end - 1]))
+                seedArg[--end] = 0;
+        };
+        trimEnd();
+        SeedSpeed speed = SeedSpeed::Normal;
+        if (end > 5 && isspace((unsigned char)seedArg[end - 5])) {
+            if (!strcasecmp(seedArg + end - 4, "fast"))
+                speed = SeedSpeed::Fast;
+            else if (!strcasecmp(seedArg + end - 4, "slow"))
+                speed = SeedSpeed::Slow;
+            if (speed != SeedSpeed::Normal) {
+                seedArg[end -= 4] = 0;
+                trimEnd();
+            }
+        }
+        arg = seedArg;
         char pkg[12] = {0}; // hub: "!seed <#n|sha8> ID" picks a stored package
 #if defined(LORA_OTA_HUB)
         const char *sp = strchr(arg, ' ');
@@ -547,13 +569,18 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
             return;
         }
 #if defined(LORA_OTA_HUB)
-        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, pkg[0] ? pkg : nullptr);
+        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, pkg[0] ? pkg : nullptr, speed);
 #else
-        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes);
+        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, speed);
 #endif
         switch (res) {
         case R::Ok:
-            snprintf(msg, sizeof(msg), "OK seeding !%08x at 2%% airtime; result follows. !ota shows progress", num);
+            if (speed == SeedSpeed::Fast)
+                snprintf(msg, sizeof(msg), "OK seeding !%08x fast at %u%% airtime; result follows. !ota shows progress", num,
+                         (unsigned)lora_ota::fastLimitPercent());
+            else
+                snprintf(msg, sizeof(msg), "OK seeding !%08x at %s airtime; result follows. !ota shows progress", num,
+                         speed == SeedSpeed::Slow ? "0.5%" : "2%");
             break;
         case R::SameTarget:
             snprintf(msg, sizeof(msg), "ALREADY seeding !%08x", num);

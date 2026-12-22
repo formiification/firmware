@@ -29,7 +29,8 @@ class LoraOtaModule : public SinglePortModule,
     enum class TextResult : uint8_t { Ok, Busy, NoImage, NotReady, Installed, SameTarget, Idle, Unsupported };
     using TextNotify = void (*)(NodeNum to, const uint8_t *key, const char *text);
     void setTextNotify(TextNotify fn) { textNotify = fn; }
-    TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key);
+    TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key,
+                        lora_ota::SeedSpeed speed = lora_ota::SeedSpeed::Normal);
     TextResult textSeedStop();
     TextResult textInstall();
     void textStatus(char *out, size_t len) const;
@@ -96,7 +97,7 @@ class LoraOtaModule : public SinglePortModule,
     void sendSeedReport(NodeNum to, uint8_t channel, NodeNum target, RelayState state, uint8_t targetPhase, uint16_t acked,
                         uint16_t total, uint8_t reject, uint8_t session);
     bool relayActive() const;
-    RelayState beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille);
+    RelayState beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille, bool fast = false);
     void installNow(uint32_t rebootDelayMs);
     TextNotify textNotify = nullptr;
     void requestKey(NodeNum peer, uint8_t channel);
@@ -105,7 +106,6 @@ class LoraOtaModule : public SinglePortModule,
     uint16_t rxResumes = 0;             // since boot: a receive session resumed with blocks already in flash
     void noteHops(const meshtastic_MeshPacket &mp);
     int hopsTo(NodeNum peer) const;
-    static uint32_t frameAirMs(size_t len);
     uint32_t requestWaitMs() const;
     void sendRequestNow(const uint8_t *data, size_t len);
 

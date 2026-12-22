@@ -25,7 +25,8 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
     using TextNotify = void (*)(NodeNum to, const uint8_t *key, const char *text);
     void setTextNotify(TextNotify fn) { textNotify = fn; }
     // pkg: a package number from !ota ("3" or "#3") or a sha8 prefix; nullptr = newest for the target's board.
-    TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key, const char *pkg = nullptr);
+    TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key, const char *pkg = nullptr,
+                        lora_ota::SeedSpeed speed = lora_ota::SeedSpeed::Normal);
     TextResult textSeedStop();
     TextResult textInstall() { return TextResult::Unsupported; }
     void textStatus(char *out, size_t len) const;
@@ -64,6 +65,7 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
         uint8_t queries = 0;
         uint32_t lastQueryMs = 0;
         uint32_t seq = 0; // a package chosen by the admin, 0 = newest for the target's board
+        bool fast = false;
     } probe;
     struct RelayCtl {
         NodeNum commander = 0;
@@ -82,7 +84,7 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
                         uint16_t total, uint8_t reject, uint8_t session);
     bool isAdminCommand(const meshtastic_MeshPacket &mp) const;
     void requestKey(NodeNum peer, uint8_t channel);
-    RelayState startProbe(NodeNum target, uint8_t channel, uint8_t duty, uint32_t seq = 0);
+    RelayState startProbe(NodeNum target, uint8_t channel, uint8_t duty, uint32_t seq = 0, bool fast = false);
     const lora_ota::StoredPackage *resolve(const char *sel) const;
     void probeAnswered(const uint8_t *status, size_t n);
     void probeFailed(RelayState s, const char *why);

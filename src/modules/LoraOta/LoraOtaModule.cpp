@@ -34,7 +34,6 @@ constexpr uint32_t NEIGHBOR_QUERY_INTERVAL_MS = 30 * 1000;
 constexpr uint32_t STATUS_JITTER_MIN_MS = 300;
 constexpr uint32_t STATUS_JITTER_MAX_MS = 4000;
 constexpr uint32_t KEY_REQUEST_INTERVAL_MS = 60 * 1000;
-constexpr uint32_t PACKET_OVERHEAD = 16 + 12 + 6; // header, PKI tag/nonce, Data protobuf around our payload
 // Receiver side of the airtime share the seeder asks for in Start (OtaProtocol.h): default and clamp.
 constexpr uint16_t RX_DUTY_DEFAULT_PERMILLE = 35, RX_DUTY_MIN_PERMILLE = 5, RX_DUTY_MAX_PERMILLE = 45;
 constexpr uint32_t POLL_BACKOFF_MAX_MS = 60 * 1000;
@@ -107,11 +106,6 @@ void LoraOtaModule::sendSimple(NodeNum to, uint8_t channel, uint8_t type, uint8_
     uint8_t f[ota_common::kFrameHeaderLen];
     ota_common::frame_header_pack(h, f);
     sendTo(to, channel, f, sizeof(f), zeroHop);
-}
-
-uint32_t LoraOtaModule::frameAirMs(size_t len)
-{
-    return RadioLibInterface::instance ? RadioLibInterface::instance->getPacketTime(len + PACKET_OVERHEAD) : 0;
 }
 
 uint32_t LoraOtaModule::requestWaitMs() const
@@ -490,14 +484,14 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
     relayReport(true);
 }
 
-RelayState LoraOtaModule::beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille)
+RelayState LoraOtaModule::beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille, bool fast)
 {
     if (relayActive() || rx || phase == Phase::Verifying || phase == Phase::Installing)
         return RelayState::Busy;
     if (!staging.seedable() || target == 0 || target == nodeDB->getNodeNum())
         return RelayState::NoImage;
     relayCtl = RelayCtl{};
-    if (!relay.begin(target, channel, dutyPermille, &stagingSource))
+    if (!relay.begin(target, channel, dutyPermille, &stagingSource, fast))
         return RelayState::NoImage;
     relayKey.reset(target);
     setIntervalFromNow(0);
@@ -676,16 +670,16 @@ int32_t LoraOtaModule::runOnce()
             }
         }
     }
-    return 1000;
+    return relay.nextTickMs();
 }
 
 // ---------- text commands (NodeListCmd)
 
-LoraOtaModule::TextResult LoraOtaModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key)
+LoraOtaModule::TextResult LoraOtaModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key, SeedSpeed speed)
 {
     if (relayActive())
         return relay.target == target ? TextResult::SameTarget : TextResult::Busy;
-    switch (beginRelay(target, 0, TEXT_SEED_DUTY_PERMILLE)) {
+    switch (beginRelay(target, 0, seedDutyPermille(speed), speed == SeedSpeed::Fast)) {
     case RelayState::Starting:
         relayCtl.textTo = requester;
         memcpy(relayCtl.textKey, key, sizeof(relayCtl.textKey));
@@ -761,6 +755,10 @@ void LoraOtaModule::textStatus(char *out, size_t len) const
     if (n < len && relay.state != RelayState::Idle)
         n += snprintf(out + n, len - n, "\nseed !%08x %s %u/%u", relay.target, relayStateName(relay.state), relay.ackedCount,
                       (unsigned)relay.total());
+    if (n < len && relay.fast && relayActive())
+        n += snprintf(out + n, len - n, " fast %u%% x%u", (unsigned)fastLimitPercent(), relay.repeat);
+    else if (n < len && relayActive() && relay.dutyPermille == SLOW_SEED_DUTY_PERMILLE)
+        n += snprintf(out + n, len - n, " slow 0.5%%");
     if (n < len && (relay.resumes || relay.nodeInfoPushes || keyRestores || rxResumes))
         n += snprintf(out + n, len - n, "\nresumes: seed %u (nodeinfo %u), rx %u; keys restored %u", relay.resumes,
                       relay.nodeInfoPushes, rxResumes, keyRestores);
