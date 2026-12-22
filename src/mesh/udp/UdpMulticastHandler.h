@@ -112,7 +112,7 @@ class UdpMulticastHandler final : private concurrency::OSThread
 #else
         if (!rxQueue.push(packet.data(), packetLength))
 #endif
-            LOG_WARN("UDP receive queue full or datagram too long (len=%u), dropping", packetLength);
+            LOG_WARN("UDP drop: queue full or len %u too long", packetLength);
     }
 
     int32_t runOnce() override
