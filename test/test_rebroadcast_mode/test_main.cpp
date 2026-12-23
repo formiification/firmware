@@ -448,9 +448,54 @@ void test_upgraded_copy_is_relayed_with_its_received_ciphertext(void)
     assertRelayedAsReceived(upgraded, pipelineRadio->lastSent());
 }
 
+// fork: a stock ROUTER runs CORE_PORTNUMS_ONLY, which skips every port that is not on its list - also in a packet addressed
+// to us (Router::dispatchReceived()). LoRaOTA has to be on that list: without it such a router ignores the panel, takes
+// no update over LoRa and passes none on, while text commands still work, so it looks like a radio problem. The second
+// frame keeps the filter itself honest: a port that is not on the list must still be skipped.
+class PortCounter : public SinglePortModule
+{
+  public:
+    explicit PortCounter(meshtastic_PortNum port) : SinglePortModule("portCounter", port) {}
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &) override
+    {
+        calls++;
+        return ProcessMessage::CONTINUE;
+    }
+    uint32_t calls = 0;
+};
+static PortCounter *otaPort = nullptr, *audioPort = nullptr;
+
+/// A channel frame for us from a direct neighbour, as the radio delivers it.
+static meshtastic_MeshPacket makeNeighbourFrame(meshtastic_PortNum port, PacketId id)
+{
+    meshtastic_MeshPacket p = makeDecoded(REMOTE_NODE, LOCAL_NODE, port, SMALL_PAYLOAD);
+    p.id = id;
+    p.hop_limit = p.hop_start = 3;
+    p.decoded.has_bitfield = true;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    return channelEncode(p);
+}
+
+void test_core_portnums_only_delivers_lora_ota_to_us(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
+    otaPort->calls = audioPort->calls = 0;
+    runPipelineIngress(makeNeighbourFrame(meshtastic_PortNum_LORA_OTA_APP, 0xADB00001));
+    TEST_ASSERT_EQUAL_MESSAGE(1, otaPort->calls, "a LoRaOTA frame for us was dropped before the modules");
+
+    runPipelineIngress(makeNeighbourFrame(meshtastic_PortNum_AUDIO_APP, 0xADB00002));
+    TEST_ASSERT_EQUAL_MESSAGE(0, audioPort->calls, "a port outside the core list got through");
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL; // and the counter does count
+    runPipelineIngress(makeNeighbourFrame(meshtastic_PortNum_AUDIO_APP, 0xADB00003));
+    TEST_ASSERT_EQUAL(1, audioPort->calls);
+    drainPhoneQueue();
+}
+
 void setup()
 {
     pipelineHarnessCreate();
+    otaPort = new PortCounter(meshtastic_PortNum_LORA_OTA_APP);
+    audioPort = new PortCounter(meshtastic_PortNum_AUDIO_APP);
     UNITY_BEGIN();
     RUN_TEST(test_remote_admin_between_other_nodes_relays_in_every_mode);
     RUN_TEST(test_pki_unicast_between_strangers_relays_unless_mode_needs_identity);
@@ -458,6 +503,7 @@ void setup()
     RUN_TEST(test_known_source_satisfies_known_only_and_local_only);
     RUN_TEST(test_known_party_on_a_foreign_channel_is_declined);
     RUN_TEST(test_unknown_channel_broadcast_relays_in_core_portnums_only);
+    RUN_TEST(test_core_portnums_only_delivers_lora_ota_to_us);
     RUN_TEST(test_licensed_node_never_relays_opaque_traffic);
     RUN_TEST(test_licensed_node_relays_decoded_unless_a_party_is_known_unlicensed);
     RUN_TEST(test_opaque_relay_header_gates_hold);
@@ -468,6 +514,8 @@ void setup()
     RUN_TEST(test_readable_frame_is_relayed_with_its_received_ciphertext);
     RUN_TEST(test_upgraded_copy_is_relayed_with_its_received_ciphertext);
     const int result = UNITY_END();
+    delete audioPort;
+    delete otaPort;
     pipelineHarnessDestroy();
     exit(result);
 }
