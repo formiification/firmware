@@ -752,6 +752,9 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
 {
     if (mp_encrypted.via_mqtt)
         return; // Don't send messages that came from MQTT back into MQTT
+    if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+        mp_decoded.decoded.portnum == meshtastic_PortNum_LORA_OTA_APP)
+        return; // fork: firmware updates between nodes, thousands of frames nobody on the broker can use
 #if USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
     if (isBlockedEventCoordinatePacket(&mp_decoded)) {
         LOG_DEBUG("MQTT onSend - Suppress coordinate packet on event channel");

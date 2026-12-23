@@ -30,7 +30,7 @@ class LoraOtaModule : public SinglePortModule,
     using TextNotify = void (*)(NodeNum to, const uint8_t *key, const char *text);
     void setTextNotify(TextNotify fn) { textNotify = fn; }
     TextResult textSeed(NodeNum target, NodeNum requester, const uint8_t *key,
-                        lora_ota::SeedSpeed speed = lora_ota::SeedSpeed::Normal);
+                        lora_ota::SeedSpeed speed = lora_ota::SeedSpeed::Normal, bool hide = false);
     TextResult textSeedStop();
     TextResult textInstall();
     void textStatus(char *out, size_t len) const;
@@ -97,7 +97,7 @@ class LoraOtaModule : public SinglePortModule,
     void sendSeedReport(NodeNum to, uint8_t channel, NodeNum target, RelayState state, uint8_t targetPhase, uint16_t acked,
                         uint16_t total, uint8_t reject, uint8_t session);
     bool relayActive() const;
-    RelayState beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille, bool fast = false);
+    RelayState beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille, bool fast = false, bool hide = false);
     void installNow(uint32_t rebootDelayMs);
     TextNotify textNotify = nullptr;
     void requestKey(NodeNum peer, uint8_t channel);
@@ -116,6 +116,7 @@ class LoraOtaModule : public SinglePortModule,
     uint8_t lastReject = 0;
     NodeNum seeder = 0;
     uint8_t seederChannel = 0;
+    bool seederHidden = false; // it announced FEATURE_HIDDEN in its Start
     uint8_t sessionId = 0;
     uint32_t lastFrameMs = 0;
     uint32_t lastPollMs = 0;

@@ -37,7 +37,7 @@ select{padding:5px;border-radius:7px;border:1px solid var(--line);background:var
 
 <div class="card"><h2>Wyślij przez LoRa do sąsiada</h2>
 <p class="meta">Hub pyta węzeł o jego płytkę i wysyła wybraną paczkę (domyślnie najnowszą dla tej płytki). Zwykle zajmuje najwyżej 2% czasu antenowego; <b>slow</b> 0,5%, <b>fast</b> do <span id="fastp">9</span>%. Węzeł instaluje ją dopiero na komendę <code>!install</code>.</p>
-<div class="row"><select id="tgt"></select><select id="pkgsel"></select><select id="speed" title="Tempo wysyłania"><option value="">zwykłe, 2%</option><option value="fast">fast</option><option value="slow">slow, 0,5%</option></select><button id="seedbtn" onclick="seed()">Wyślij</button><button class="ghost" onclick="stopSeed()">Zatrzymaj</button></div>
+<div class="row"><select id="tgt"></select><select id="pkgsel"></select><select id="speed" title="Tempo wysyłania"><option value="">zwykłe, 2%</option><option value="fast">fast</option><option value="slow">slow, 0,5%</option></select><label class="meta" title="Bramki MQTT nie publikują takich ramek. Działa, gdy węzeł docelowy ma firmware, które to obsługuje."><input type="checkbox" id="hid"> ukryj przed MQTT</label><button id="seedbtn" onclick="seed()">Wyślij</button><button class="ghost" onclick="stopSeed()">Zatrzymaj</button></div>
 <div id="seedst" class="meta" style="margin-top:10px"></div></div>
 </main>
 <script>
@@ -54,10 +54,10 @@ async function refresh(){try{S=await (await fetch('/api/v1/loraota/status',{cach
  const k=$('pkgsel'),kv=k.value;k.innerHTML='<option value="0">najnowsza dla płytki celu</option>'+S.packages.map(p=>`<option value="${p.seq}">#${p.seq} ${esc(p.env)} ${esc(p.version)}</option>`).join('');k.value=kv||'0';
  const s=S.seed;let h='';
  if(s.probing)h=`Pytam ${s.target} o płytkę…`;
- else if(s.state!=='idle'){const pct=s.total?Math.round(s.acked*100/s.total):0;h=`${s.target}: <b>${s.state}</b> ${s.acked}/${s.total} bloków${s.mode?' · '+s.mode:''}${s.seq?' (paczka #'+s.seq+')':''}<div class="bar"><div style="width:${pct}%"></div></div>`}
+ else if(s.state!=='idle'){const pct=s.total?Math.round(s.acked*100/s.total):0;h=`${s.target}: <b>${s.state}</b> ${s.acked}/${s.total} bloków${s.mode?' · '+s.mode:''}${s.hide?(s.hidden?' · ukryte przed MQTT':' · jeszcze widoczne w MQTT'):''}${s.seq?' (paczka #'+s.seq+')':''}<div class="bar"><div style="width:${pct}%"></div></div>`}
  if(s.note)h+=`<div>Ostatnio: ${esc(s.note)}</div>`;$('seedst').innerHTML=h||'Nic nie jest wysyłane.';}
 async function del(seq){if(!confirm('Usunąć paczkę #'+seq+'?'))return;const r=await fetch('/api/v1/loraota/package?seq='+seq,{method:'DELETE'});if(!r.ok)alert((await r.json()).error||r.status);refresh()}
-async function seed(){const t=$('tgt').value;if(!t)return;const r=await fetch('/api/v1/loraota/seed?target='+encodeURIComponent(t)+'&seq='+$('pkgsel').value+'&speed='+$('speed').value,{method:'POST'});const j=await r.json();if(!r.ok)alert(j.error||r.status);refresh()}
+async function seed(){const t=$('tgt').value;if(!t)return;const r=await fetch('/api/v1/loraota/seed?target='+encodeURIComponent(t)+'&seq='+$('pkgsel').value+'&speed='+$('speed').value+'&hidden='+($('hid').checked?1:0),{method:'POST'});const j=await r.json();if(!r.ok)alert(j.error||r.status);refresh()}
 async function stopSeed(){await fetch('/api/v1/loraota/seed/stop',{method:'POST'});refresh()}
 // --- seed-ota .zip -> .pkg (header + manifest + signature + payload), cut out of the seed image
 const u16=(b,o)=>b[o]|b[o+1]<<8,u32=(b,o)=>(b[o]|b[o+1]<<8|b[o+2]<<16|b[o+3]<<24)>>>0;

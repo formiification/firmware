@@ -55,7 +55,7 @@ class Seeder
 
     // Leaves are hashed here (reads every block once); false if the source cannot be read.
     // fast: push blocks at fastLimitPercent() instead of answering the target's paced Requests.
-    bool begin(NodeNum target, uint8_t channel, uint8_t dutyPermille, SeedSource *src, bool fast = false);
+    bool begin(NodeNum target, uint8_t channel, uint8_t dutyPermille, SeedSource *src, bool fast = false, bool hide = false);
     bool active() const
     {
         return !over_ && (state == RelayState::Starting || state == RelayState::Transferring || state == RelayState::Done);
@@ -87,6 +87,8 @@ class Seeder
     uint16_t nodeInfoPushes = 0;  // our NodeInfo sent to a silent target so it can decrypt us again
     uint32_t startedMs = 0;
     bool fast = false;
+    bool hide = false;   // ordered hidden (FEATURE_HIDDEN)
+    bool hidden = false; // and the target announced it takes such frames: the host flags ours
     uint8_t repeat = 1; // fast: copies of every fragment, adapted to the losses
 
   private:

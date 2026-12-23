@@ -123,7 +123,7 @@ bool KeyGuard::keep()
 
 // ---------- Seeder
 
-bool Seeder::begin(NodeNum t, uint8_t ch, uint8_t duty, SeedSource *src, bool fastMode)
+bool Seeder::begin(NodeNum t, uint8_t ch, uint8_t duty, SeedSource *src, bool fastMode, bool hideFrames)
 {
     const ota_common::Manifest &m = src->manifest();
     block_.assign(m.block_size, 0);
@@ -146,6 +146,8 @@ bool Seeder::begin(NodeNum t, uint8_t ch, uint8_t duty, SeedSource *src, bool fa
     nodeInfoPushes = 0;
     session = (uint8_t)random(1, 256);
     over_ = false;
+    hide = hideFrames;
+    hidden = false;
     ackedCount = 0;
     baseHave = 0;
     targetPhase = 0xFF;
@@ -209,6 +211,9 @@ void Seeder::frame(const OtaFrameHeader &h, const uint8_t *p, size_t n)
     }
     if (h.session != session || !src_)
         return;
+    if (hide && (h.type == OtaFrameType::Request || h.type == OtaFrameType::Ack || h.type == OtaFrameType::Done) &&
+        (h.total & FEATURE_HIDDEN))
+        hidden = true;
     lastRxMs_ = millis();
     // One unanswered Start is routine: a target pacing itself at a low duty asks for the next block less often
     // than our 60 s re-kick. Two or more mean it really went silent mid-transfer and came back.
@@ -290,7 +295,7 @@ void Seeder::sendStart()
             nodeInfoPushes++;
         LOG_INFO("LoRa OTA: relay target 0x%08x silent, sent it our NodeInfo (%u)", target, nodeInfoPushes);
     }
-    uint8_t f[ota_common::kFrameHeaderLen + 13];
+    uint8_t f[ota_common::kFrameHeaderLen + START_FEATURES + 1];
     OtaFrameHeader h{OtaFrameType::Start, session, 0, 0, 0};
     ota_common::frame_header_pack(h, f);
     uint8_t *b = f + ota_common::kFrameHeaderLen;
@@ -300,6 +305,7 @@ void Seeder::sendStart()
     putLe16(b + 8, sizeof(ota_common::Manifest));
     putLe16(b + 10, 64);
     b[12] = dutyPermille; // the target paces its requests to this
+    b[START_FEATURES] = hide ? FEATURE_HIDDEN : 0;
     host_.seedSend(target, channel, f, sizeof(f));
     lastStartMs_ = millis();
 }
@@ -566,7 +572,7 @@ void Seeder::fastTick()
         sendStart();
         fastLoad(ota_common::kIndexManifest);
         state = RelayState::Transferring;
-        fastSent(ota_common::kFrameHeaderLen + 13);
+        fastSent(ota_common::kFrameHeaderLen + START_FEATURES + 1);
         return;
     }
     switch (step_) {

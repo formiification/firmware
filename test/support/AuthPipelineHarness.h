@@ -415,9 +415,10 @@ static constexpr NodeNum TARGET_NODE = 0x0D0D0D0D; // the node being administere
 /// heard off the air by a third node (us). The engine is left holding whatever DH key it held on
 /// entry, so a caller may install its own key before or after building the frame.
 static meshtastic_MeshPacket makePkiUnicastBetween(const RelayIdentity &from, const RelayIdentity &to, meshtastic_PortNum port,
-                                                   PacketId id, bool wantAck = false)
+                                                   PacketId id, bool wantAck = false, bool bitfield = false)
 {
     meshtastic_Data d = meshtastic_Data_init_zero;
+    d.has_bitfield = bitfield; // what tells a 0-hop frame from one of pre-hop firmware
     d.portnum = port;
     d.payload.size = SMALL_PAYLOAD;
     for (size_t i = 0; i < SMALL_PAYLOAD; i++)

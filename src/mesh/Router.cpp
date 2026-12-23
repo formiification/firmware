@@ -1698,6 +1698,14 @@ void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
     }
 }
 
+// fork: a LoRaOTA frame between neighbours may carry the via_mqtt flag so that gateways do not publish it (FEATURE_HIDDEN in
+// OtaProtocol.h). Its port is known only after decryption, so ignore_mqtt lets a frame of this shape through until then.
+static bool maybeHiddenLoraOta(const meshtastic_MeshPacket &p)
+{
+    return p.via_mqtt && p.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && p.hop_start == 0 &&
+           p.hop_limit == 0 && !isBroadcast(p.to) && isToUs(&p);
+}
+
 void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 {
     bool skipHandle = false;
@@ -1742,6 +1750,14 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
             cancelSending(p->from, p->id);
         skipHandle = true;
     } else if (decodedState == DecodeState::DECODE_SUCCESS) {
+        if (src == RX_SRC_RADIO && maybeHiddenLoraOta(*p)) {
+            if (p->decoded.portnum == meshtastic_PortNum_LORA_OTA_APP && p->pki_encrypted) {
+                p->via_mqtt = false; // it came over the air from this very neighbour; p_encrypted keeps the flag
+            } else if (config.lora.ignore_mqtt) {
+                LOG_DEBUG("Msg came in via MQTT from 0x%08x", p->from);
+                skipHandle = true;
+            }
+        }
         // parsing was successful, queue for our recipient
         if (src == RX_SRC_LOCAL)
             printPacket("handleReceived(LOCAL)", p);
@@ -1899,6 +1915,10 @@ void Router::perhapsUplinkOpaquePki(meshtastic_MeshPacket *p)
     if (!mqtt || !moduleConfig.mqtt.enabled || !moduleConfig.mqtt.encryption_enabled || p->via_mqtt || p->channel != 0 ||
         p->id == 0 || isBroadcast(p->to) || isToUs(p) || isFromUs(p))
         return;
+    // fork: a DM sent for 0 hops is between two neighbours (our LoRaOTA transfers, thousands of frames): of no use to
+    // anyone on the broker.
+    if (p->hop_start == 0 && p->hop_limit == 0)
+        return;
 
     for (const auto &seen : opaqueUplinkSeen) {
         if (seen.from == p->from && seen.id == p->id)
@@ -1975,7 +1995,7 @@ void Router::perhapsHandleReceived(meshtastic_MeshPacket *p)
         return;
     }
 
-    if (config.lora.ignore_mqtt && p->via_mqtt) {
+    if (config.lora.ignore_mqtt && p->via_mqtt && !maybeHiddenLoraOta(*p)) {
         clearRoutingAuthCache();
         LOG_DEBUG("Msg came in via MQTT from 0x%08x", p->from);
         packetPool.release(p);

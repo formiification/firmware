@@ -456,12 +456,14 @@ class PortCounter : public SinglePortModule
 {
   public:
     explicit PortCounter(meshtastic_PortNum port) : SinglePortModule("portCounter", port) {}
-    ProcessMessage handleReceived(const meshtastic_MeshPacket &) override
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override
     {
         calls++;
+        lastViaMqtt = mp.via_mqtt;
         return ProcessMessage::CONTINUE;
     }
     uint32_t calls = 0;
+    bool lastViaMqtt = false;
 };
 static PortCounter *otaPort = nullptr, *audioPort = nullptr;
 
@@ -491,6 +493,87 @@ void test_core_portnums_only_delivers_lora_ota_to_us(void)
     drainPhoneQueue();
 }
 
+/// A PKI DM for us from a direct neighbour, sent for 0 hops with the via_mqtt flag, as a hidden LoRaOTA frame is.
+static meshtastic_MeshPacket makeFlaggedDm(const RelayIdentity &from, const RelayIdentity &us, meshtastic_PortNum port, PacketId id)
+{
+    meshtastic_MeshPacket p = makePkiUnicastBetween(from, us, port, id, false, /*bitfield=*/true);
+    p.hop_limit = p.hop_start = 0;
+    p.via_mqtt = true;
+    return p;
+}
+
+// fork: LoRaOTA frames between two neighbours carry the via_mqtt flag so that no gateway publishes them
+// (FEATURE_HIDDEN in OtaProtocol.h). Every node with "Ignore MQTT" on drops flagged frames, so Router lets that one
+// shape through until the port is known. Without the exception such a node never hears the transfer it agreed to.
+// The rest pins how narrow it is: other ports, and frames that have travelled, stay ignored; and the neighbour must
+// not be recorded as heard via MQTT, which would drop it from the direct neighbours that !seed accepts.
+void test_hidden_lora_ota_passes_ignore_mqtt_and_nothing_else_does(void)
+{
+    const RelayIdentity remote = makeIdentity(REMOTE_NODE), us = installOurIdentity();
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->setPublicKey(REMOTE_NODE, remote.pub);
+    mockNodeDB->markHasUser(REMOTE_NODE);
+    useDHKey(us.priv);
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    config.lora.ignore_mqtt = true;
+    otaPort->calls = audioPort->calls = 0;
+
+    runPipelineIngress(makeFlaggedDm(remote, us, meshtastic_PortNum_LORA_OTA_APP, 0xADB10001));
+    TEST_ASSERT_EQUAL_MESSAGE(1, otaPort->calls, "a hidden LoRaOTA frame was dropped as MQTT traffic");
+    TEST_ASSERT_FALSE_MESSAGE(otaPort->lastViaMqtt, "the modules and NodeDB must see a radio neighbour");
+
+    runPipelineIngress(makeFlaggedDm(remote, us, meshtastic_PortNum_AUDIO_APP, 0xADB10002));
+    TEST_ASSERT_EQUAL_MESSAGE(0, audioPort->calls, "another port used the exception to get past ignore_mqtt");
+
+    meshtastic_MeshPacket travelled = makeFlaggedDm(remote, us, meshtastic_PortNum_LORA_OTA_APP, 0xADB10003);
+    travelled.hop_start = 3;
+    runPipelineIngress(travelled);
+    TEST_ASSERT_EQUAL_MESSAGE(1, otaPort->calls, "a frame that really came through MQTT was let in");
+
+    config.lora.ignore_mqtt = false;
+    runPipelineIngress(makeFlaggedDm(remote, us, meshtastic_PortNum_AUDIO_APP, 0xADB10004));
+    TEST_ASSERT_EQUAL(1, audioPort->calls); // the frame itself is fine
+    drainPhoneQueue();
+}
+
+// fork: a 0-hop DM between two other nodes is a LoRaOTA transfer in progress, thousands of frames that are of no use to
+// anyone on a broker: a gateway of ours must not publish it, while a DM that travels is still published
+// (test_packet_signing C20). The same frame with hops left is the control.
+void test_zero_hop_dm_between_others_is_not_uplinked(void)
+{
+    moduleConfig.mqtt.enabled = true;
+    moduleConfig.mqtt.encryption_enabled = true;
+    strcpy(moduleConfig.mqtt.root, "msh");
+    channels.getByIndex(0).settings.uplink_enabled = true;
+    const RelayIdentity a = makeIdentity(ADMIN_NODE), b = makeIdentity(TARGET_NODE);
+
+    meshtastic_MeshPacket direct = makePkiUnicastBetween(a, b, meshtastic_PortNum_LORA_OTA_APP, 0xADB20001);
+    direct.hop_limit = direct.hop_start = 0;
+    runPipelineIngress(direct);
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineMqtt->queueSize(), "a 0-hop DM between two neighbours went to the broker");
+
+    runPipelineIngress(makePkiUnicastBetween(a, b, meshtastic_PortNum_LORA_OTA_APP, 0xADB20002));
+    TEST_ASSERT_EQUAL(1, pipelineMqtt->queueSize());
+    pipelineMqtt->clearQueue();
+    drainPhoneQueue();
+}
+
+// fork: nor does a node publish the LoRaOTA frames it sends or receives itself (MQTT::onSend()), hidden or not: a hub with
+// WiFi would otherwise put its own transfer on the broker. Another port on the same path is the control.
+void test_own_lora_ota_is_not_uplinked(void)
+{
+    moduleConfig.mqtt.enabled = true;
+    moduleConfig.mqtt.encryption_enabled = true;
+    strcpy(moduleConfig.mqtt.root, "msh");
+    channels.getByIndex(0).settings.uplink_enabled = true;
+    for (const auto port : {meshtastic_PortNum_LORA_OTA_APP, meshtastic_PortNum_TELEMETRY_APP}) {
+        const meshtastic_MeshPacket sent = makeDecoded(LOCAL_NODE, REMOTE_NODE, port, SMALL_PAYLOAD);
+        pipelineMqtt->onSend(channelEncode(sent), sent, 0);
+        TEST_ASSERT_EQUAL(port == meshtastic_PortNum_LORA_OTA_APP ? 0 : 1, pipelineMqtt->queueSize());
+        pipelineMqtt->clearQueue();
+    }
+}
+
 void setup()
 {
     pipelineHarnessCreate();
@@ -504,6 +587,9 @@ void setup()
     RUN_TEST(test_known_party_on_a_foreign_channel_is_declined);
     RUN_TEST(test_unknown_channel_broadcast_relays_in_core_portnums_only);
     RUN_TEST(test_core_portnums_only_delivers_lora_ota_to_us);
+    RUN_TEST(test_hidden_lora_ota_passes_ignore_mqtt_and_nothing_else_does);
+    RUN_TEST(test_zero_hop_dm_between_others_is_not_uplinked);
+    RUN_TEST(test_own_lora_ota_is_not_uplinked);
     RUN_TEST(test_licensed_node_never_relays_opaque_traffic);
     RUN_TEST(test_licensed_node_relays_decoded_unless_a_party_is_known_unlicensed);
     RUN_TEST(test_opaque_relay_header_gates_hold);

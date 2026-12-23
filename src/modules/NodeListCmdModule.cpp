@@ -527,26 +527,30 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
                      OTA_CMD_MODULE->textSeedStop() == R::Ok ? "OK seed stopped" : "NO seed running");
             return;
         }
-        // Trailing "fast" or "slow" (not in !help): up to 9 % airtime, 40 % with override_duty_cycle; or 0.5 %
+        // Trailing options, in any order (not in !help): "fast" up to 9 % airtime, 40 % with override_duty_cycle; "slow"
+        // 0.5 %; "hidden" keeps the frames off MQTT once the target says it takes them
         using lora_ota::SeedSpeed;
         char seedArg[64];
         strlcpy(seedArg, arg, sizeof(seedArg));
-        size_t end = strlen(seedArg);
-        const auto trimEnd = [&]() {
+        SeedSpeed speed = SeedSpeed::Normal;
+        bool hide = false;
+        for (size_t end = strlen(seedArg);;) {
             while (end && isspace((unsigned char)seedArg[end - 1]))
                 seedArg[--end] = 0;
-        };
-        trimEnd();
-        SeedSpeed speed = SeedSpeed::Normal;
-        if (end > 5 && isspace((unsigned char)seedArg[end - 5])) {
-            if (!strcasecmp(seedArg + end - 4, "fast"))
+            size_t word = end;
+            while (word && !isspace((unsigned char)seedArg[word - 1]))
+                word--;
+            if (!word) // the first word is never an option
+                break;
+            if (!strcasecmp(seedArg + word, "fast"))
                 speed = SeedSpeed::Fast;
-            else if (!strcasecmp(seedArg + end - 4, "slow"))
+            else if (!strcasecmp(seedArg + word, "slow"))
                 speed = SeedSpeed::Slow;
-            if (speed != SeedSpeed::Normal) {
-                seedArg[end -= 4] = 0;
-                trimEnd();
-            }
+            else if (!strcasecmp(seedArg + word, "hidden"))
+                hide = true;
+            else
+                break;
+            seedArg[end = word] = 0;
         }
         arg = seedArg;
         char pkg[12] = {0}; // hub: "!seed <#n|sha8> ID" picks a stored package
@@ -573,18 +577,18 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
             return;
         }
 #if defined(LORA_OTA_HUB)
-        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, pkg[0] ? pkg : nullptr, speed);
+        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, pkg[0] ? pkg : nullptr, speed, hide);
 #else
-        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, speed);
+        const auto res = OTA_CMD_MODULE->textSeed(num, mp.from, mp.public_key.bytes, speed, hide);
 #endif
         switch (res) {
         case R::Ok:
             if (speed == SeedSpeed::Fast)
-                snprintf(msg, sizeof(msg), "OK seeding !%08x fast at %u%% airtime; result follows. !ota shows progress", num,
-                         (unsigned)lora_ota::fastLimitPercent());
+                snprintf(msg, sizeof(msg), "OK seeding !%08x fast%s at %u%% airtime; result follows. !ota shows progress", num,
+                         hide ? " hidden" : "", (unsigned)lora_ota::fastLimitPercent());
             else
-                snprintf(msg, sizeof(msg), "OK seeding !%08x at %s airtime; result follows. !ota shows progress", num,
-                         speed == SeedSpeed::Slow ? "0.5%" : "2%");
+                snprintf(msg, sizeof(msg), "OK seeding !%08x%s at %s airtime; result follows. !ota shows progress", num,
+                         hide ? " hidden" : "", speed == SeedSpeed::Slow ? "0.5%" : "2%");
             break;
         case R::SameTarget:
             snprintf(msg, sizeof(msg), "ALREADY seeding !%08x", num);

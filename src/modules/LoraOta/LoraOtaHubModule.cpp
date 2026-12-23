@@ -87,6 +87,8 @@ void LoraOtaHubModule::sendTo(NodeNum to, uint8_t channel, const uint8_t *data, 
     if (zeroHop)
         p->hop_limit = 0; // bulk frames never flood
     p->want_ack = false;
+    if (zeroHop && relay.active() && relay.hidden && to == relay.target)
+        p->via_mqtt = true; // "do not publish", see FEATURE_HIDDEN
     if (len && !loraOtaBulkFrame(data[0]))
         p->priority = meshtastic_MeshPacket_Priority_RESPONSE;
     p->decoded.payload.size = len;
@@ -162,7 +164,7 @@ void LoraOtaHubModule::sendStatus(NodeNum to, uint8_t channel, NodeNum via, int8
     putLe32(p + 116, via);
     p[120] = static_cast<uint8_t>(viaSnrQ);
     auto sat8 = [](uint16_t v) { return static_cast<uint8_t>(v > 255 ? 255 : v); };
-    p[STATUS_FEATURES] = FEATURE_SEED_SPEED;
+    p[STATUS_FEATURES] = FEATURE_SEED_SPEED | FEATURE_HIDDEN;
     p[121] = sat8(keyRestores);
     p[122] = sat8(relay.nodeInfoPushes);
     p[123] = sat8(relay.resumes);
@@ -257,7 +259,7 @@ void LoraOtaHubModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8
         relayReport(true);
         return;
     }
-    RelayState r = startProbe(target, channel, relayDutyPermille(speed), 0, speed == SeedSpeed::Fast);
+    RelayState r = startProbe(target, channel, relayDutyPermille(speed), 0, speed == SeedSpeed::Fast, n >= 6 && (p[5] & SEED_HIDDEN));
     if (r != RelayState::Starting) {
         sendSeedReport(mp.from, mp.channel, target, r, 0xFF, 0, 0, 0, 0);
         return;
@@ -266,14 +268,14 @@ void LoraOtaHubModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8
     relayCtl.commanderChannel = mp.channel;
 }
 
-RelayState LoraOtaHubModule::startProbe(NodeNum target, uint8_t channel, uint8_t duty, uint32_t seq, bool fast)
+RelayState LoraOtaHubModule::startProbe(NodeNum target, uint8_t channel, uint8_t duty, uint32_t seq, bool fast, bool hide)
 {
     if (busy())
         return RelayState::Busy;
     if (store_.packages().empty() || target == 0 || target == nodeDB->getNodeNum() || (seq && !store_.find(seq)))
         return RelayState::NoImage;
     relayCtl = RelayCtl{};
-    probe = Pending{true, target, channel, duty, 0, 0, seq, fast};
+    probe = Pending{true, target, channel, duty, 0, 0, seq, fast, hide};
     lastNote[0] = 0;
     requestKey(target, channel);
     setIntervalFromNow(0);
@@ -347,7 +349,7 @@ void LoraOtaHubModule::probeAnswered(const uint8_t *p, size_t n)
     }
     source_.set(*pick);
     probe.active = false;
-    if (!relay.begin(probe.target, probe.channel, probe.duty, &source_, probe.fast)) {
+    if (!relay.begin(probe.target, probe.channel, probe.duty, &source_, probe.fast, probe.hide)) {
         probeFailed(RelayState::NoImage, "cannot read the stored package");
         return;
     }
@@ -457,7 +459,7 @@ const lora_ota::StoredPackage *LoraOtaHubModule::resolve(const char *sel) const
 }
 
 LoraOtaHubModule::TextResult LoraOtaHubModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key, const char *pkg,
-                                                        SeedSpeed speed)
+                                                        SeedSpeed speed, bool hide)
 {
     if (busy())
         return (relay.active() ? relay.target : probe.target) == target ? TextResult::SameTarget : TextResult::Busy;
@@ -468,7 +470,7 @@ LoraOtaHubModule::TextResult LoraOtaHubModule::textSeed(NodeNum target, NodeNum 
             return TextResult::NoPackage;
         seq = p->seq;
     }
-    switch (startProbe(target, 0, seedDutyPermille(speed), seq, speed == SeedSpeed::Fast)) {
+    switch (startProbe(target, 0, seedDutyPermille(speed), seq, speed == SeedSpeed::Fast, hide)) {
     case RelayState::Starting:
         relayCtl.textTo = requester;
         memcpy(relayCtl.textKey, key, sizeof(relayCtl.textKey));
@@ -491,9 +493,9 @@ LoraOtaHubModule::TextResult LoraOtaHubModule::textSeedStop()
     return TextResult::Ok;
 }
 
-RelayState LoraOtaHubModule::webSeed(NodeNum target, uint32_t seq, SeedSpeed speed)
+RelayState LoraOtaHubModule::webSeed(NodeNum target, uint32_t seq, SeedSpeed speed, bool hide)
 {
-    return startProbe(target, 0, seedDutyPermille(speed), seq, speed == SeedSpeed::Fast);
+    return startProbe(target, 0, seedDutyPermille(speed), seq, speed == SeedSpeed::Fast, hide);
 }
 
 bool LoraOtaHubModule::webStop()
@@ -518,6 +520,8 @@ LoraOtaHubModule::SeedView LoraOtaHubModule::seedView() const
     v.total = relay.total();
     v.seq = relay.state != RelayState::Idle ? source_.package().seq : probe.seq;
     v.note = lastNote;
+    v.hide = probe.active ? probe.hide : relay.active() && relay.hide;
+    v.hidden = v.hide && relay.active() && relay.hidden;
     if (probe.active ? probe.fast : relay.active() && relay.fast)
         v.mode = "fast";
     else if (probe.active ? probe.duty == SLOW_SEED_DUTY_PERMILLE
@@ -562,6 +566,8 @@ void LoraOtaHubModule::textStatus(char *out, size_t len, unsigned page) const
         n += snprintf(out + n, len - n, " fast %u%% x%u", (unsigned)fastLimitPercent(), relay.repeat);
     else if (n < len && !probe.active && relay.active() && relay.dutyPermille == SLOW_SEED_DUTY_PERMILLE)
         n += snprintf(out + n, len - n, " slow 0.5%%");
+    if (n < len && !probe.active && relay.active() && relay.hide)
+        n += snprintf(out + n, len - n, relay.hidden ? " hidden" : " not hidden yet");
     if (n < len && (relay.resumes || relay.nodeInfoPushes || keyRestores))
         n += snprintf(out + n, len - n, "\nresumes %u (nodeinfo %u), keys %u", relay.resumes, relay.nodeInfoPushes, keyRestores);
 }

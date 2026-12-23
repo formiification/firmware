@@ -60,11 +60,13 @@ constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 20; // node-to-node seed started by 
 constexpr float FAST_DUTY_OF_LIMIT = 0.9f;
 constexpr float FAST_MAX_PERCENT = 40.0f;
 constexpr uint8_t SLOW_SEED_DUTY_PERMILLE = 5; // "!seed ID slow": the lowest pace a receiver accepts
-// Of a !seed text command, the hub's page, or a panel's SeedTo (byte 5; absent or unknown = Normal, older nodes ignore it).
+// Of a !seed text command, the hub's page, or a panel's SeedTo (byte 5, low 4 bits; absent or unknown = Normal, older
+// nodes ignore it). SEED_HIDDEN in the same byte asks for a hidden transfer.
 enum class SeedSpeed : uint8_t { Normal = 0, Fast = 1, Slow = 2 };
+constexpr uint8_t SEED_HIDDEN = 0x10;
 constexpr SeedSpeed seedSpeedFrom(uint8_t v)
 {
-    return v <= static_cast<uint8_t>(SeedSpeed::Slow) ? static_cast<SeedSpeed>(v) : SeedSpeed::Normal;
+    return (v & 0x0F) <= static_cast<uint8_t>(SeedSpeed::Slow) ? static_cast<SeedSpeed>(v & 0x0F) : SeedSpeed::Normal;
 }
 constexpr uint8_t seedDutyPermille(SeedSpeed s)
 {
@@ -81,6 +83,13 @@ constexpr uint8_t STATUS_VERSION = 2;
 constexpr size_t STATUS_LEN = 126;
 constexpr size_t STATUS_FEATURES = 125; // bit field, absent (0) on builds before 2026-12-23
 constexpr uint8_t FEATURE_SEED_SPEED = 0x01; // SeedTo may carry a SeedSpeed after the channel
+// The node takes our 0-hop frames with the header's via_mqtt flag set, even with ignore_mqtt on (Router.cpp). MQTT gateways
+// never publish a frame with that flag, so a transfer between two such nodes stays off the public brokers. It is used only
+// when the seed was ordered "hidden", and by each side only once the other has announced this: the sender in Start (byte
+// 13, absent or 0 for an ordinary seed), the receiver in the header field `total` of its
+// Requests, Acks and Done, which older builds send as 0 and ignore.
+constexpr uint8_t FEATURE_HIDDEN = 0x02;
+constexpr size_t START_FEATURES = 13;
 
 const char *relayStateName(RelayState s);
 

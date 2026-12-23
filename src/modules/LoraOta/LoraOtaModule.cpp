@@ -98,6 +98,8 @@ void LoraOtaModule::sendTo(NodeNum to, uint8_t channel, const uint8_t *data, siz
     if (hops >= 0)
         p->hop_limit = hops; // bulk frames never flood; a direct neighbour is answered at 0 hops
     p->want_ack = false;
+    if (p->hop_limit == 0 && ((relay.active() && relay.hidden && to == relay.target) || (seederHidden && to == seeder)))
+        p->via_mqtt = true; // "do not publish", see FEATURE_HIDDEN
     if (len && !loraOtaBulkFrame(data[0]))
         p->priority = meshtastic_MeshPacket_Priority_RESPONSE;
     p->decoded.payload.size = len;
@@ -129,6 +131,12 @@ void LoraOtaModule::sendRequestNow(const uint8_t *data, size_t len)
 
 void LoraOtaModule::send_frame(const uint8_t *data, size_t len)
 {
+    uint8_t own[ota_common::kFrameHeaderLen]; // the receiver's frames are bare headers: Request, Ack, Done
+    if (len == sizeof(own)) {
+        memcpy(own, data, len);
+        own[6] |= FEATURE_HIDDEN; // low byte of `total`
+        data = own;
+    }
     if (len && data[0] == static_cast<uint8_t>(OtaFrameType::Request) && len <= sizeof(pendingReq)) {
         uint32_t wait = requestWaitMs();
         if (!wait) {
@@ -234,7 +242,7 @@ void LoraOtaModule::sendStatus(NodeNum to, uint8_t channel, NodeNum via, int8_t 
     p[122] = sat8(relay.nodeInfoPushes); // our NodeInfo sent to a silent relay target
     p[123] = sat8(relay.resumes);        // relay target answered again after going silent
     p[124] = sat8(rxResumes);            // receive sessions resumed from flash (since boot)
-    p[STATUS_FEATURES] = FEATURE_SEED_SPEED;
+    p[STATUS_FEATURES] = FEATURE_SEED_SPEED | FEATURE_HIDDEN;
     sendTo(to, channel, b, sizeof(b), false);
 }
 
@@ -285,6 +293,7 @@ void LoraOtaModule::startSession(const meshtastic_MeshPacket &mp, uint8_t sessio
     verify.reset();
     seeder = mp.from;
     seederChannel = mp.channel;
+    seederHidden = false; // the Start being handled may set it
     sessionId = session;
     lastReject = 0;
     frameGapMs = GAP_INITIAL_MS;
@@ -414,6 +423,7 @@ ProcessMessage LoraOtaModule::handleReceived(const meshtastic_MeshPacket &mp)
         captureManifest(h, body, bodyLen);
     if (h.type == OtaFrameType::Start) {
         uint16_t d = bodyLen >= 13 ? body[12] : RX_DUTY_DEFAULT_PERMILLE;
+        seederHidden = bodyLen > START_FEATURES && (body[START_FEATURES] & FEATURE_HIDDEN);
         rxDutyPermille = d < RX_DUTY_MIN_PERMILLE ? RX_DUTY_MIN_PERMILLE : d > RX_DUTY_MAX_PERMILLE ? RX_DUTY_MAX_PERMILLE : d;
     }
     reqAirMs += frameAirMs(len); // the seeder's airtime counts against our share
@@ -479,7 +489,7 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
         return;
     }
     if (refusal == RelayState::Idle)
-        refusal = beginRelay(target, channel, relayDutyPermille(speed), speed == SeedSpeed::Fast);
+        refusal = beginRelay(target, channel, relayDutyPermille(speed), speed == SeedSpeed::Fast, n >= 6 && (p[5] & SEED_HIDDEN));
     if (refusal != RelayState::Starting) {
         LOG_WARN("LoRa OTA: SeedTo 0x%08x from 0x%08x refused (%u)", target, mp.from, (unsigned)refusal);
         sendSeedReport(mp.from, mp.channel, target, refusal, 0xFF, 0, 0, 0, 0);
@@ -491,14 +501,14 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
     relayReport(true);
 }
 
-RelayState LoraOtaModule::beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille, bool fast)
+RelayState LoraOtaModule::beginRelay(NodeNum target, uint8_t channel, uint8_t dutyPermille, bool fast, bool hide)
 {
     if (relayActive() || rx || phase == Phase::Verifying || phase == Phase::Installing)
         return RelayState::Busy;
     if (!staging.seedable() || target == 0 || target == nodeDB->getNodeNum())
         return RelayState::NoImage;
     relayCtl = RelayCtl{};
-    if (!relay.begin(target, channel, dutyPermille, &stagingSource, fast))
+    if (!relay.begin(target, channel, dutyPermille, &stagingSource, fast, hide))
         return RelayState::NoImage;
     relayKey.reset(target);
     setIntervalFromNow(0);
@@ -682,11 +692,12 @@ int32_t LoraOtaModule::runOnce()
 
 // ---------- text commands (NodeListCmd)
 
-LoraOtaModule::TextResult LoraOtaModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key, SeedSpeed speed)
+LoraOtaModule::TextResult LoraOtaModule::textSeed(NodeNum target, NodeNum requester, const uint8_t *key, SeedSpeed speed,
+                                                  bool hide)
 {
     if (relayActive())
         return relay.target == target ? TextResult::SameTarget : TextResult::Busy;
-    switch (beginRelay(target, 0, seedDutyPermille(speed), speed == SeedSpeed::Fast)) {
+    switch (beginRelay(target, 0, seedDutyPermille(speed), speed == SeedSpeed::Fast, hide)) {
     case RelayState::Starting:
         relayCtl.textTo = requester;
         memcpy(relayCtl.textKey, key, sizeof(relayCtl.textKey));
@@ -766,6 +777,8 @@ void LoraOtaModule::textStatus(char *out, size_t len) const
         n += snprintf(out + n, len - n, " fast %u%% x%u", (unsigned)fastLimitPercent(), relay.repeat);
     else if (n < len && relayActive() && relay.dutyPermille == SLOW_SEED_DUTY_PERMILLE)
         n += snprintf(out + n, len - n, " slow 0.5%%");
+    if (n < len && relayActive() && relay.hide)
+        n += snprintf(out + n, len - n, relay.hidden ? " hidden" : " not hidden yet");
     if (n < len && (relay.resumes || relay.nodeInfoPushes || keyRestores || rxResumes))
         n += snprintf(out + n, len - n, "\nresumes: seed %u (nodeinfo %u), rx %u; keys restored %u", relay.resumes,
                       relay.nodeInfoPushes, rxResumes, keyRestores);
