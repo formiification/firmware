@@ -29,13 +29,14 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
                         lora_ota::SeedSpeed speed = lora_ota::SeedSpeed::Normal);
     TextResult textSeedStop();
     TextResult textInstall() { return TextResult::Unsupported; }
-    void textStatus(char *out, size_t len) const;
+    void textStatus(char *out, size_t len, unsigned page = 1) const; // page 2 and up: older packages only
     void verLine(char *out, size_t len) const; // the !ver line
     static const char *helpText();
 
     // Web page / HTTP API (LoraOtaHubHttp.cpp)
     lora_ota::OtaPackageStore &store() { return store_; }
-    RelayState webSeed(NodeNum target, uint32_t seq); // seq 0 = newest for the target's board; 2 % airtime
+    // seq 0 = newest for the target's board; 2 % airtime at normal speed
+    RelayState webSeed(NodeNum target, uint32_t seq, lora_ota::SeedSpeed speed = lora_ota::SeedSpeed::Normal);
     bool webStop();
     bool removePackage(uint32_t seq); // false if unknown or in use by a seed
     struct SeedView {
@@ -45,6 +46,7 @@ class LoraOtaHubModule : public SinglePortModule, private concurrency::OSThread,
         uint16_t acked = 0, total = 0;
         uint32_t seq = 0;
         const char *note = "";
+        const char *mode = ""; // "fast", "slow" or empty
     };
     SeedView seedView() const;
     uint32_t busySeq() const; // package a seed is using (kept when making room)

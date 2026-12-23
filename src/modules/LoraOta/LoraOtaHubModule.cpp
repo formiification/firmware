@@ -87,6 +87,8 @@ void LoraOtaHubModule::sendTo(NodeNum to, uint8_t channel, const uint8_t *data, 
     if (zeroHop)
         p->hop_limit = 0; // bulk frames never flood
     p->want_ack = false;
+    if (len && !loraOtaBulkFrame(data[0]))
+        p->priority = meshtastic_MeshPacket_Priority_RESPONSE;
     p->decoded.payload.size = len;
     memcpy(p->decoded.payload.bytes, data, len);
     service->sendToMesh(p);
@@ -160,6 +162,7 @@ void LoraOtaHubModule::sendStatus(NodeNum to, uint8_t channel, NodeNum via, int8
     putLe32(p + 116, via);
     p[120] = static_cast<uint8_t>(viaSnrQ);
     auto sat8 = [](uint16_t v) { return static_cast<uint8_t>(v > 255 ? 255 : v); };
+    p[STATUS_FEATURES] = FEATURE_SEED_SPEED;
     p[121] = sat8(keyRestores);
     p[122] = sat8(relay.nodeInfoPushes);
     p[123] = sat8(relay.resumes);
@@ -237,6 +240,7 @@ void LoraOtaHubModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8
 {
     NodeNum target = n >= 4 ? getLe32(p) : 0;
     uint8_t channel = n >= 5 ? p[4] : 0;
+    const SeedSpeed speed = n >= 6 ? seedSpeedFrom(p[5]) : SeedSpeed::Normal;
     if (!isAdminCommand(mp)) {
         sendSeedReport(mp.from, mp.channel, target, RelayState::Denied, 0xFF, 0, 0, 0, 0);
         return;
@@ -253,7 +257,7 @@ void LoraOtaHubModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8
         relayReport(true);
         return;
     }
-    RelayState r = startProbe(target, channel, RELAY_DUTY_PERMILLE);
+    RelayState r = startProbe(target, channel, relayDutyPermille(speed), 0, speed == SeedSpeed::Fast);
     if (r != RelayState::Starting) {
         sendSeedReport(mp.from, mp.channel, target, r, 0xFF, 0, 0, 0, 0);
         return;
@@ -427,7 +431,7 @@ int32_t LoraOtaHubModule::runOnce()
 
 const char *LoraOtaHubModule::helpText()
 {
-    return "!ota: packages (#n) and seed status\n!seed ID: newest package for ID's board\n!seed #n ID (or sha8 ID): that "
+    return "!ota: packages (#n) and seed status\n!ota 2: older ones\n!seed ID: newest package for ID's board\n!seed #n ID (or sha8 ID): that "
            "package\n!seed stop. All at 2% airtime";
 }
 
@@ -487,9 +491,9 @@ LoraOtaHubModule::TextResult LoraOtaHubModule::textSeedStop()
     return TextResult::Ok;
 }
 
-RelayState LoraOtaHubModule::webSeed(NodeNum target, uint32_t seq)
+RelayState LoraOtaHubModule::webSeed(NodeNum target, uint32_t seq, SeedSpeed speed)
 {
-    return startProbe(target, 0, TEXT_SEED_DUTY_PERMILLE, seq);
+    return startProbe(target, 0, seedDutyPermille(speed), seq, speed == SeedSpeed::Fast);
 }
 
 bool LoraOtaHubModule::webStop()
@@ -514,6 +518,11 @@ LoraOtaHubModule::SeedView LoraOtaHubModule::seedView() const
     v.total = relay.total();
     v.seq = relay.state != RelayState::Idle ? source_.package().seq : probe.seq;
     v.note = lastNote;
+    if (probe.active ? probe.fast : relay.active() && relay.fast)
+        v.mode = "fast";
+    else if (probe.active ? probe.duty == SLOW_SEED_DUTY_PERMILLE
+                          : relay.active() && relay.dutyPermille == SLOW_SEED_DUTY_PERMILLE)
+        v.mode = "slow";
     return v;
 }
 
@@ -522,15 +531,26 @@ void LoraOtaHubModule::verLine(char *out, size_t len) const
     snprintf(out, len, "\nOTA hub %u packages", (unsigned)store_.packages().size());
 }
 
-void LoraOtaHubModule::textStatus(char *out, size_t len) const
+void LoraOtaHubModule::textStatus(char *out, size_t len, unsigned page) const
 {
+    constexpr size_t PER_PAGE = 3; // what fits one text message
     const auto &pk = store_.packages();
-    size_t n = snprintf(out, len, "OTA hub %u pkgs, %u KB free", (unsigned)pk.size(), (unsigned)(store_.freeBytes() / 1024));
-    for (size_t i = 0; i < pk.size() && i < 3 && n < len; i++)
+    const size_t pages = pk.empty() ? 1 : (pk.size() + PER_PAGE - 1) / PER_PAGE;
+    if (page < 1 || page > pages) {
+        snprintf(out, len, "NO PAGE %u (1-%u)", page, (unsigned)pages);
+        return;
+    }
+    const size_t first = (page - 1) * PER_PAGE;
+    size_t n = page == 1 ? snprintf(out, len, "OTA hub %u pkgs, %u KB free", (unsigned)pk.size(),
+                                    (unsigned)(store_.freeBytes() / 1024))
+                         : snprintf(out, len, "OTA hub page %u/%u", page, (unsigned)pages);
+    for (size_t i = first; i < pk.size() && i < first + PER_PAGE && n < len; i++)
         n += snprintf(out + n, len - n, "\n#%u %.*s %.*s", (unsigned)pk[i].seq, 32, pk[i].manifest.env, 24,
                       pk[i].manifest.base_version);
-    if (n < len && pk.size() > 3)
-        n += snprintf(out + n, len - n, "\n+%u older", (unsigned)(pk.size() - 3));
+    if (n < len && page < pages)
+        n += snprintf(out + n, len - n, "\n+%u older: !ota %u", (unsigned)(pk.size() - first - PER_PAGE), page + 1);
+    if (page > 1)
+        return;
     if (n < len && probe.active)
         n += snprintf(out + n, len - n, "\nseed !%08x asking its board", probe.target);
     else if (n < len && relay.state != RelayState::Idle)

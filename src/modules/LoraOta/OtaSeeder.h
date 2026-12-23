@@ -58,7 +58,7 @@ class Seeder
     bool begin(NodeNum target, uint8_t channel, uint8_t dutyPermille, SeedSource *src, bool fast = false);
     bool active() const
     {
-        return state == RelayState::Starting || state == RelayState::Transferring || state == RelayState::Done;
+        return !over_ && (state == RelayState::Starting || state == RelayState::Transferring || state == RelayState::Done);
     }
     void frame(const ota_common::OtaFrameHeader &h, const uint8_t *p, size_t n);
     void tick();
@@ -77,7 +77,7 @@ class Seeder
     uint8_t channel = 0;
     uint8_t session = 0;
     RelayState state = RelayState::Idle;
-    uint16_t ackedCount = 0;
+    uint16_t ackedCount = 0; // blocks the target gained since the start: from its Requests, Acks and Status
     uint16_t baseHave = 0; // blocks of this image the target already held (resumed transfer), 0 if unknown
     uint8_t targetPhase = 0xFF;
     uint8_t targetReject = 0;
@@ -90,6 +90,7 @@ class Seeder
     uint8_t repeat = 1; // fast: copies of every fragment, adapted to the losses
 
   private:
+    void setHeld(uint16_t have);
     // Fast mode: one unit (manifest, or proof + block) goes out fragment by fragment at our own pace, then we wait
     // for its Ack. The target's Status is the truth about what it holds; a Query asks for it when an Ack is missing.
     enum class FastStep : uint8_t { Send, WaitAck, WaitStatus };
@@ -109,7 +110,7 @@ class Seeder
     SeederHost &host_;
     SeedSource *src_ = nullptr;
     std::vector<ota_common::Hash256> leaves_;
-    std::vector<bool> acked_;
+    bool over_ = true; // finish() ran: a relay can end as Done (sent, never heard verified), which is active until then
     std::vector<uint8_t> block_;
     uint32_t lastStartMs_ = 0;
     uint32_t lastRxMs_ = 0;

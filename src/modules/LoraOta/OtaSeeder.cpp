@@ -37,7 +37,15 @@ constexpr uint8_t FAST_QUERIES = 4;                  // unanswered Queries befor
 constexpr uint8_t FAST_MAX_REPEAT = 5;
 constexpr uint8_t FAST_MIN_TRIES = 6, FAST_WINDOW = 12; // block attempts that decide about the repeat count
 constexpr uint8_t FAST_QUEUE_MAX = 2;                   // frames waiting for the radio before we hold back
-constexpr uint8_t PHASE_RECEIVING = 1, PHASE_VERIFYING = 2, PHASE_READY = 3;
+constexpr uint8_t PHASE_RECEIVING = 1, PHASE_VERIFYING = 2, PHASE_READY = 3, PHASE_FAILED = 4;
+constexpr uint8_t STAGING_READY = 3, STAGING_INSTALLED = 5;
+
+// The target's Status says it holds this very image, checked: ready to install, or already installed and running.
+bool holdsVerified(const ota_common::Manifest &m, const uint8_t *p, size_t n)
+{
+    return n >= 32 && p[1] != PHASE_RECEIVING && p[1] != PHASE_VERIFYING && (p[2] == STAGING_READY || p[2] == STAGING_INSTALLED) &&
+           memcmp(p + 24, m.output_sha256, 8) == 0;
+}
 
 uint16_t fragments(size_t len)
 {
@@ -137,7 +145,7 @@ bool Seeder::begin(NodeNum t, uint8_t ch, uint8_t duty, SeedSource *src, bool fa
     resumes = 0;
     nodeInfoPushes = 0;
     session = (uint8_t)random(1, 256);
-    acked_.assign(m.block_count, false);
+    over_ = false;
     ackedCount = 0;
     baseHave = 0;
     targetPhase = 0xFF;
@@ -188,8 +196,12 @@ void Seeder::frame(const OtaFrameHeader &h, const uint8_t *p, size_t n)
         if (n >= 4) {
             targetPhase = p[1];
             targetReject = p[3];
-            if (state == RelayState::Done && (p[1] == 3 || p[1] == 4))
-                finish(p[1] == 3 ? RelayState::Verified : RelayState::Failed);
+            if (active() && state == RelayState::Done && src_) {
+                if (p[1] == PHASE_READY || holdsVerified(src_->manifest(), p, n))
+                    finish(RelayState::Verified);
+                else if (p[1] == PHASE_FAILED)
+                    finish(RelayState::Failed);
+            }
         }
         if (fast && active() && src_)
             fastStatus(h.session, p, n);
@@ -215,6 +227,8 @@ void Seeder::frame(const OtaFrameHeader &h, const uint8_t *p, size_t n)
     case OtaFrameType::Request:
         if (state == RelayState::Starting)
             state = RelayState::Transferring;
+        if (h.index < m.block_count)
+            setHeld(h.index); // it asks for the lowest block it lacks
         if (!airTime->isTxAllowedAirUtil()) {
             LOG_DEBUG("LoRa OTA: relay paused, airtime budget used"); // the target re-requests after its poll
             return;
@@ -238,11 +252,8 @@ void Seeder::frame(const OtaFrameHeader &h, const uint8_t *p, size_t n)
         }
         break;
     case OtaFrameType::Ack:
-        if (h.index < acked_.size() && !acked_[h.index]) {
-            acked_[h.index] = true;
-            ackedCount++;
-            host_.seedProgress(false);
-        }
+        if (h.index < m.block_count && h.index >= progress())
+            setHeld(h.index + 1);
         break;
     case OtaFrameType::Done:
         ackedCount = m.block_count;
@@ -256,6 +267,14 @@ void Seeder::frame(const OtaFrameHeader &h, const uint8_t *p, size_t n)
     default:
         break;
     }
+}
+
+void Seeder::setHeld(uint16_t have)
+{
+    if (have < baseHave)
+        baseHave = have; // it lost its staged copy and starts lower than it was at the beginning
+    ackedCount = have - baseHave;
+    host_.seedProgress(false);
 }
 
 void Seeder::sendStart()
@@ -323,10 +342,9 @@ void Seeder::finish(RelayState s)
     if (s == RelayState::Cancelled || s == RelayState::Timeout)
         sendSimple(static_cast<uint8_t>(OtaFrameType::Abort), 0);
     state = s;
+    over_ = true;
     leaves_.clear();
     leaves_.shrink_to_fit();
-    acked_.clear();
-    acked_.shrink_to_fit();
     block_.clear();
     block_.shrink_to_fit();
     first_.clear();
@@ -438,8 +456,7 @@ void Seeder::fastAdvance(uint16_t have)
         progressMs_ = millis();
     have_ = have;
     blockFails_ = 0;
-    ackedCount = have > baseHave ? have - baseHave : 0;
-    host_.seedProgress(false);
+    setHeld(have);
     if (have_ < src_->manifest().block_count)
         fastLoad(have_);
     else
@@ -484,13 +501,16 @@ void Seeder::fastStatus(uint8_t statusSession, const uint8_t *p, size_t n)
     const uint8_t phase = p[1];
     const uint16_t have = std::min<uint16_t>((uint16_t)(p[4] | p[5] << 8), m.block_count);
     const bool ours = memcmp(p + 24, m.output_sha256, 8) == 0;
-    if (ours && (phase == PHASE_VERIFYING || phase == PHASE_READY) && statusSession == session) {
+    if (holdsVerified(m, p, n)) { // whatever its session: it may have installed the image and rebooted
+        ackedCount = m.block_count;
+        finish(RelayState::Verified);
+        return;
+    }
+    if (ours && phase == PHASE_VERIFYING && statusSession == session) {
         ackedCount = m.block_count;
         state = RelayState::Done;
         doneMs_ = millis();
         host_.seedProgress(true);
-        if (phase == PHASE_READY)
-            finish(RelayState::Verified);
         return;
     }
     if (phase != PHASE_RECEIVING || statusSession != session) { // no session with us: (re)start it

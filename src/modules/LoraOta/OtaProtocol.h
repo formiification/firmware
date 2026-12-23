@@ -26,6 +26,13 @@ enum class LoraOtaExtFrame : uint8_t {
     QueryNeighbors = 17, // admin (PKI) -> node: broadcast a 0-hop Query whose Status goes to the reply-to node
 };
 
+// Everything but the image itself (ota-common's Manifest 2, Block 3, Proof 4) is a short question or answer. At default
+// priority a busy router sends those only after all the traffic it relays, minutes late.
+constexpr bool loraOtaBulkFrame(uint8_t type)
+{
+    return type >= 2 && type <= 4;
+}
+
 enum class RelayState : uint8_t {
     Idle = 0,
     Starting = 1,
@@ -53,16 +60,27 @@ constexpr uint8_t TEXT_SEED_DUTY_PERMILLE = 20; // node-to-node seed started by 
 constexpr float FAST_DUTY_OF_LIMIT = 0.9f;
 constexpr float FAST_MAX_PERCENT = 40.0f;
 constexpr uint8_t SLOW_SEED_DUTY_PERMILLE = 5; // "!seed ID slow": the lowest pace a receiver accepts
-enum class SeedSpeed : uint8_t { Normal, Fast, Slow }; // of a !seed text command
+// Of a !seed text command, the hub's page, or a panel's SeedTo (byte 5; absent or unknown = Normal, older nodes ignore it).
+enum class SeedSpeed : uint8_t { Normal = 0, Fast = 1, Slow = 2 };
+constexpr SeedSpeed seedSpeedFrom(uint8_t v)
+{
+    return v <= static_cast<uint8_t>(SeedSpeed::Slow) ? static_cast<SeedSpeed>(v) : SeedSpeed::Normal;
+}
 constexpr uint8_t seedDutyPermille(SeedSpeed s)
 {
     return s == SeedSpeed::Slow ? SLOW_SEED_DUTY_PERMILLE : TEXT_SEED_DUTY_PERMILLE;
+}
+constexpr uint8_t relayDutyPermille(SeedSpeed s) // the same for a panel's SeedTo
+{
+    return s == SeedSpeed::Slow ? SLOW_SEED_DUTY_PERMILLE : RELAY_DUTY_PERMILLE;
 }
 
 // Status frame body (after the frame header). Version 2; fields appended later keep the version: readers
 // check the length.
 constexpr uint8_t STATUS_VERSION = 2;
-constexpr size_t STATUS_LEN = 125;
+constexpr size_t STATUS_LEN = 126;
+constexpr size_t STATUS_FEATURES = 125; // bit field, absent (0) on builds before 2026-12-23
+constexpr uint8_t FEATURE_SEED_SPEED = 0x01; // SeedTo may carry a SeedSpeed after the channel
 
 const char *relayStateName(RelayState s);
 

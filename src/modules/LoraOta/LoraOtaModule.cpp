@@ -98,6 +98,8 @@ void LoraOtaModule::sendTo(NodeNum to, uint8_t channel, const uint8_t *data, siz
     if (hops >= 0)
         p->hop_limit = hops; // bulk frames never flood; a direct neighbour is answered at 0 hops
     p->want_ack = false;
+    if (len && !loraOtaBulkFrame(data[0]))
+        p->priority = meshtastic_MeshPacket_Priority_RESPONSE;
     p->decoded.payload.size = len;
     memcpy(p->decoded.payload.bytes, data, len);
     service->sendToMesh(p);
@@ -232,6 +234,7 @@ void LoraOtaModule::sendStatus(NodeNum to, uint8_t channel, NodeNum via, int8_t 
     p[122] = sat8(relay.nodeInfoPushes); // our NodeInfo sent to a silent relay target
     p[123] = sat8(relay.resumes);        // relay target answered again after going silent
     p[124] = sat8(rxResumes);            // receive sessions resumed from flash (since boot)
+    p[STATUS_FEATURES] = FEATURE_SEED_SPEED;
     sendTo(to, channel, b, sizeof(b), false);
 }
 
@@ -461,6 +464,7 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
 {
     NodeNum target = n >= 4 ? (NodeNum)p[0] | (NodeNum)p[1] << 8 | (NodeNum)p[2] << 16 | (NodeNum)p[3] << 24 : 0;
     uint8_t channel = n >= 5 ? p[4] : 0;
+    const SeedSpeed speed = n >= 6 ? seedSpeedFrom(p[5]) : SeedSpeed::Normal;
     RelayState refusal = RelayState::Idle;
     if (!isAdminCommand(mp))
         refusal = RelayState::Denied;
@@ -475,7 +479,7 @@ void LoraOtaModule::handleSeedTo(const meshtastic_MeshPacket &mp, const uint8_t 
         return;
     }
     if (refusal == RelayState::Idle)
-        refusal = beginRelay(target, channel, RELAY_DUTY_PERMILLE);
+        refusal = beginRelay(target, channel, relayDutyPermille(speed), speed == SeedSpeed::Fast);
     if (refusal != RelayState::Starting) {
         LOG_WARN("LoRa OTA: SeedTo 0x%08x from 0x%08x refused (%u)", target, mp.from, (unsigned)refusal);
         sendSeedReport(mp.from, mp.channel, target, refusal, 0xFF, 0, 0, 0, 0);

@@ -511,7 +511,11 @@ void NodeListCmdModule::handleOta(const meshtastic_MeshPacket &mp, const char *c
         if (matchCommand(arg, "help"))
             sendText(mp.from, mp.public_key.bytes, OtaCmdModule::helpText());
         else {
+#if defined(LORA_OTA_HUB)
+            OTA_CMD_MODULE->textStatus(msg, sizeof(msg), std::max(1UL, strtoul(arg, nullptr, 10))); // !ota 2: older packages
+#else
             OTA_CMD_MODULE->textStatus(msg, sizeof(msg));
+#endif
             sendText(mp.from, mp.public_key.bytes, msg);
         }
         return;

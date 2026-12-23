@@ -4,7 +4,7 @@
 //   GET    /api/v1/loraota/packages       JSON catalog
 //   GET    /api/v1/loraota/status         catalog + seed state + direct neighbours
 //   DELETE /api/v1/loraota/package?seq=N
-//   POST   /api/v1/loraota/seed?target=!xxxxxxxx[&seq=N]   (2 % airtime, seq 0 = newest for the target's board)
+//   POST   /api/v1/loraota/seed?target=!xxxxxxxx[&seq=N][&speed=fast|slow]   (else 2 % airtime; seq 0 = newest for the target's board)
 //   POST   /api/v1/loraota/seed/stop
 // Anyone on the LAN can upload, as with the rest of the device web API, but a package is kept only if it is signed
 // by one of this node's admin keys and its payload matches the manifest.
@@ -182,7 +182,8 @@ void handleStatus(HTTPRequest *req, HTTPResponse *res)
     snprintf(tgt, sizeof(tgt), "!%08x", s.target);
     j += "],\"seed\":{\"probing\":" + std::string(s.probing ? "true" : "false") + ",\"target\":" + jstr(tgt) +
          ",\"state\":" + jstr(lora_ota::relayStateName(s.state)) + ",\"acked\":" + std::to_string(s.acked) +
-         ",\"total\":" + std::to_string(s.total) + ",\"seq\":" + std::to_string(s.seq) + ",\"note\":" + jstr(s.note) + "}";
+         ",\"total\":" + std::to_string(s.total) + ",\"seq\":" + std::to_string(s.seq) + ",\"note\":" + jstr(s.note) + ",\"mode\":" + jstr(s.mode) +
+         "},\"fast_percent\":" + std::to_string((unsigned)lora_ota::fastLimitPercent());
     reply(res, 200, j + ",\"neighbours\":" + neighboursJson() + "}");
 }
 
@@ -206,7 +207,10 @@ void handleSeed(HTTPRequest *req, HTTPResponse *res)
         ts++;
     NodeNum target = strtoul(ts, nullptr, 16);
     uint32_t seq = param(req, "seq", q) ? strtoul(q.c_str(), nullptr, 10) : 0;
-    RelayState r = loraOtaHubModule->webSeed(target, seq);
+    lora_ota::SeedSpeed speed = lora_ota::SeedSpeed::Normal;
+    if (param(req, "speed", q))
+        speed = q == "fast" ? lora_ota::SeedSpeed::Fast : q == "slow" ? lora_ota::SeedSpeed::Slow : speed;
+    RelayState r = loraOtaHubModule->webSeed(target, seq, speed);
     if (r != RelayState::Starting)
         return reply(res, 409,
                      "{\"error\":" + jstr(r == RelayState::Busy ? "busy: a seed is running" : "no such package or target") + "}");
