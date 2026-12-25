@@ -913,7 +913,12 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
         // A favorite that hears only the base needs that relay as its implicit ACK before its retransmissions run out.
         // Ask the packet history, not the queued copy: our copy's hops no longer show how the packet reached us
         // (a favorite router's relay keeps its hop_limit, event mode caps hop_start).
-        if (nodeDB && router && nodeDB->isFavorite(p->from) && router->wasHeardFromSender(p->id, p->from))
+        // Skip infrastructure roles favorited for Zero-Cost Hops so roof bases don't dogpile the router window.
+        const meshtastic_NodeInfoLite *sender = nodeDB ? nodeDB->getMeshNode(p->from) : nullptr;
+        if (sender && router && nodeInfoLiteIsFavorite(sender) &&
+            !IS_ONE_OF(sender->role, meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
+                       meshtastic_Config_DeviceConfig_Role_CLIENT_BASE) &&
+            router->wasHeardFromSender(p->id, p->from))
             return true;
         // Channel text goes out early so a conversation keeps its order. The queued relay is encrypted by now, so the
         // portnum survives only as the HIGH priority fixPriority() gave it (TEXT_MESSAGE_APP; ADMIN_APP is never broadcast)
