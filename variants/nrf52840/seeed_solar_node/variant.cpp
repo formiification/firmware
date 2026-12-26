@@ -102,5 +102,9 @@ void initVariant()
     digitalWrite(PIN_LED2, LOW);
 
     pinMode(GPS_EN, OUTPUT);
+#if HAS_GPS
     digitalWrite(GPS_EN, HIGH);
+#else
+    digitalWrite(GPS_EN, LOW); // fork: no receiver driver to put a fitted module to sleep, keep it unpowered
+#endif
 }

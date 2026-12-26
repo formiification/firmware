@@ -121,7 +121,9 @@ static const uint8_t SCL = PIN_WIRE_SCL;
 #ifdef GPS_L76K
 #define GPS_TX_PIN D6 // 43
 #define GPS_RX_PIN D7 // 44
+#ifndef HAS_GPS // fork: a build may set HAS_GPS=0 (tiny-router: no receiver driver, fixed position kept)
 #define HAS_GPS 1
+#endif
 #define GPS_BAUDRATE 9600
 #define GPS_THREAD_INTERVAL 50
 #define PIN_SERIAL1_TX GPS_TX_PIN
