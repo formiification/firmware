@@ -1909,15 +1909,8 @@ void NodeDB::installDefaultModuleConfig()
 
 void NodeDB::installRoleDefaults(meshtastic_Config_DeviceConfig_Role role)
 {
-    if (role == meshtastic_Config_DeviceConfig_Role_ROUTER) {
-        initConfigIntervals();
-        initModuleConfigIntervals();
-        moduleConfig.telemetry.device_update_interval = default_telemetry_broadcast_interval_secs;
-        config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
-        owner.has_is_unmessagable = true;
-        owner.is_unmessagable = true;
-    } else if (role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
-        moduleConfig.telemetry.device_update_interval = ONE_DAY;
+    // fork: a router role keeps the user's intervals and rebroadcast mode (upstream resets them)
+    if (role == meshtastic_Config_DeviceConfig_Role_ROUTER || role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
         owner.has_is_unmessagable = true;
         owner.is_unmessagable = true;
     } else if (role == meshtastic_Config_DeviceConfig_Role_SENSOR) {

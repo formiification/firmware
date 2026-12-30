@@ -800,6 +800,7 @@ static NodeInfoModule *savedNodeInfoModule;
 static meshtastic_DeviceState savedDeviceState;
 static meshtastic_User savedOwner;
 static meshtastic_LocalConfig savedConfig;
+static meshtastic_LocalModuleConfig savedModuleConfig;
 static meshtastic_ChannelFile savedChannelFile;
 // Only the ham dispatcher test installs a router (allocErrorResponse() allocates through it).
 // Saved/torn down for every test so a failed assertion's longjmp cannot leave one dangling.
@@ -817,6 +818,7 @@ static void replaceAdminRadioGlobals()
     savedDeviceState = devicestate;
     savedOwner = owner;
     savedConfig = config;
+    savedModuleConfig = moduleConfig;
     savedChannelFile = channelFile;
     replacementNodeDB = new NodeDB();
     nodeDB = replacementNodeDB;
@@ -839,6 +841,7 @@ static void restoreAdminRadioGlobals()
     devicestate = savedDeviceState;
     owner = savedOwner;
     config = savedConfig;
+    moduleConfig = savedModuleConfig;
     channelFile = savedChannelFile;
     initRegion();
 }
@@ -2437,6 +2440,58 @@ class StoreForwardModuleTestShim : public StoreForwardModule // StoreForwardModu
     bool isReplaying() const { return busy; }
 };
 
+// Under test: the role branch of AdminModule::handleSetConfig and NodeDB::installRoleDefaults (src/mesh/NodeDB.cpp).
+// Fork behaviour: moving a node to ROUTER or ROUTER_LATE changes the role and nothing the user configured. Upstream rewrites
+// the position, GPS, telemetry and power intervals and the rebroadcast mode, which silently cut deployed nodes to one
+// position every 12 h. Putting any of those writes back into installRoleDefaults() fails this test.
+static void expectRouterRoleKeepsSettings(meshtastic_Config_DeviceConfig_Role role)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    config.device.node_info_broadcast_secs = 10800;
+    config.position.position_broadcast_secs = 21600;
+    config.position.gps_update_interval = 777;
+    config.power.ls_secs = 301;
+    config.power.min_wake_secs = 11;
+    config.power.sds_secs = 5001;
+    config.power.wait_bluetooth_secs = 61;
+    config.display.screen_on_secs = 601;
+    moduleConfig.telemetry.device_update_interval = 10800;
+    moduleConfig.telemetry.environment_update_interval = 3600;
+    moduleConfig.telemetry.environment_measurement_enabled = true;
+    moduleConfig.neighbor_info.update_interval = 14400;
+    const meshtastic_Config_PositionConfig position = config.position;
+    const meshtastic_Config_PowerConfig power = config.power;
+    const auto telemetry = moduleConfig.telemetry;
+
+    meshtastic_Config c = meshtastic_Config_init_zero;
+    c.which_payload_variant = meshtastic_Config_device_tag;
+    c.payload_variant.device = config.device;
+    c.payload_variant.device.role = role;
+    testAdmin->deferSaves();
+    testAdmin->handleSetConfig(c, false);
+
+    TEST_ASSERT_EQUAL(role, config.device.role);
+    TEST_ASSERT_TRUE(owner.is_unmessagable); // the one role default that stays
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_RebroadcastMode_ALL, config.device.rebroadcast_mode);
+    TEST_ASSERT_EQUAL_UINT32(10800, config.device.node_info_broadcast_secs);
+    TEST_ASSERT_EQUAL_MEMORY(&position, &config.position, sizeof(position));
+    TEST_ASSERT_EQUAL_MEMORY(&power, &config.power, sizeof(power));
+    TEST_ASSERT_EQUAL_UINT32(601, config.display.screen_on_secs);
+    TEST_ASSERT_EQUAL_MEMORY(&telemetry, &moduleConfig.telemetry, sizeof(telemetry));
+    TEST_ASSERT_EQUAL_UINT32(14400, moduleConfig.neighbor_info.update_interval);
+}
+
+static void test_handleSetConfig_routerRoleKeepsUserSettings()
+{
+    expectRouterRoleKeepsSettings(meshtastic_Config_DeviceConfig_Role_ROUTER);
+}
+
+static void test_handleSetConfig_routerLateRoleKeepsUserSettings()
+{
+    expectRouterRoleKeepsSettings(meshtastic_Config_DeviceConfig_Role_ROUTER_LATE);
+}
+
 static void test_set_channel_forgets_every_channel_proof()
 {
     usePresetLongFast();
@@ -3135,6 +3190,10 @@ void setup()
     RUN_TEST(test_presetForRegionSelection_respectsAPresetAlreadyChosen);
     RUN_TEST(test_presetForRegionSelection_ignoresNodesOnRawModemSettings);
 #endif
+
+    // Last on purpose: test_toggleNodeMuted_flipsBitAndSkipsRadioReload depends on how many tests ran before it
+    RUN_TEST(test_handleSetConfig_routerRoleKeepsUserSettings);
+    RUN_TEST(test_handleSetConfig_routerLateRoleKeepsUserSettings);
 
     exit(UNITY_END());
 }
