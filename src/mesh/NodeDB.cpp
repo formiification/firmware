@@ -2836,7 +2836,12 @@ void NodeDB::loadFromDisk()
     } disarm{*this};
 
     // Avoid push_back's power-of-2 capacity growth wasting RAM at small N.
+#ifdef NRF52840_XXAA
+    // fork: room for a store saved with the old cap of 160, whose growth could run out of heap at every boot
+    nodeDatabase.nodes.reserve(160);
+#else
     nodeDatabase.nodes.reserve(MAX_NUM_NODES);
+#endif
 
     auto state = loadProto(nodeDatabaseFileName, getMaxNodesAllocatedSize(), sizeof(meshtastic_NodeDatabase),
                            &meshtastic_NodeDatabase_msg, &nodeDatabase);

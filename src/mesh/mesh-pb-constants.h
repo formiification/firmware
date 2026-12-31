@@ -120,8 +120,10 @@ static inline int get_max_num_nodes()
 // Unreachable: the ARCH_PORTDUINO include at the top of this header defines it from variant.h.
 // Reaching here means that stopped working - still refuse to invent a divergent compile-time cap.
 #error "ARCH_PORTDUINO: configuration.h did not define MAX_NUM_NODES - check variants/native/portduino/variant.h"
+#elif defined(NRF52840_XXAA)
+#define MAX_NUM_NODES 120 // as upstream; 160 can outgrow the 28 KB LittleFS
 #else
-#define MAX_NUM_NODES 160 // nRF52840 and generic ESP32 (inc. ESP32C3 etc.)
+#define MAX_NUM_NODES 160 // generic ESP32 (inc. ESP32C3 etc.)
 #endif                    // platform
 #endif                    // MAX_NUM_NODES
 
